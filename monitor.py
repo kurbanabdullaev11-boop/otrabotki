@@ -25,7 +25,7 @@ MODE = os.environ.get("MODE", "check")
 LISTENER = os.environ.get("LISTENER") == "1"
 QUEUE_FILE = "queue.json"
 # Окно рывка по московскому времени
-LOGIN_AT = (7, 57, 0)      # во столько бот входит в портфолио
+LOGIN_AT = (7, 55, 0)      # во столько бот входит в портфолио и открывает меню
 RUSH_AT = (7, 59, 59)      # во столько первый раз жмёт «Отработки»
 RUSH_END = (8, 4, 0)       # до сюда крутит цикл
 WINDOW_START = (7, 30, 0)  # с этого времени работает только рывок, обычные проверки молчат
@@ -201,6 +201,73 @@ def dismiss(page):
         pass
 
 
+MENU_SELECTORS = [
+    "button:has-text('≡')",
+    "[aria-label*='еню' i]",
+    "[aria-label*='menu' i]",
+    "[class*='burger' i]",
+    "[class*='hamburger' i]",
+    "header button:not(:has-text('Выход')):not(:has-text('Студент'))",
+]
+
+
+def item_in_view(page, item):
+    """Пункт виден на экране (не спрятан за краем закрытого меню)."""
+    try:
+        if not item.is_visible():
+            return False
+        box = item.bounding_box()
+        vp = page.viewport_size or {"width": 1280, "height": 900}
+        return bool(box) and box["x"] + box["width"] > 5 and box["x"] < vp["width"] - 5
+    except Exception:
+        return False
+
+
+def open_menu(page):
+    """Нажимает три полоски, если меню закрыто."""
+    for sel in MENU_SELECTORS:
+        try:
+            b = page.locator(sel).first
+            if b.count() and b.is_visible():
+                b.click(timeout=1500)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def prepare_menu(page, timeout=15000):
+    """Заранее открывает главную и меню, чтобы «Отработки» были под пальцем."""
+    item = page.get_by_text("Отработки", exact=True).first
+    end = time.time() + timeout / 1000
+    opened = False
+    while time.time() < end:
+        if item_in_view(page, item):
+            return True
+        if not opened:
+            opened = open_menu(page)
+        page.wait_for_timeout(200)
+    return False
+
+
+def click_otrabotki(page, timeout=10000):
+    """Нажимает «Отработки»; если пункт спрятан, сначала открывает меню (три полоски)."""
+    item = page.get_by_text("Отработки", exact=True).first
+    end = time.time() + timeout / 1000
+    opened = False
+    while time.time() < end:
+        try:
+            if item_in_view(page, item):
+                item.click(timeout=3000)
+                return
+            if not opened:
+                opened = open_menu(page)
+        except Exception:
+            pass
+        page.wait_for_timeout(200)
+    item.click(timeout=1000)  # не нашли: бросит TimeoutError
+
+
 def open_otrabotki(page):
     """Выход в главное меню и заход в «Отработки» (так сайт обновляет данные)."""
     try:
@@ -208,7 +275,7 @@ def open_otrabotki(page):
     except Exception:
         pass  # сайт тормозит, пробуем жать кнопку на том, что успело загрузиться
     dismiss(page)
-    page.get_by_text("Отработки", exact=True).first.click(timeout=10000)
+    click_otrabotki(page, 10000)
 
 
 def wait_cards(page, limit=12):
@@ -275,14 +342,27 @@ def try_register(page, c, rule, live):
 
 def rush(page, rules, live, armed):
     """В 7:59:59 жмёт меню -> «Отработки» по кругу, пока не запишется."""
+    # заранее: главная страница и открытое меню
+    try:
+        page.goto(URL, wait_until="domcontentloaded", timeout=15000)
+        dismiss(page)
+        ok = prepare_menu(page)
+        print("Меню подготовлено" if ok else "Меню подготовить не удалось")
+    except Exception as e:
+        print("Подготовка меню:", type(e).__name__)
     wait_until(at(RUSH_AT))
     deadline = at(RUSH_END)
     attempts = {}
     loops = 0
+    first = True
     while now() < deadline:
         loops += 1
         try:
-            open_otrabotki(page)
+            if first:
+                first = False
+                click_otrabotki(page, 10000)  # без перезагрузки, ровно в 7:59:59
+            else:
+                open_otrabotki(page)
             cards = wait_cards(page)
         except Exception as e:
             print(f"  заход {loops}: {type(e).__name__}")
@@ -504,10 +584,14 @@ def main():
             rush(page, rules, live, armed)
         else:
             try:
-                page.get_by_text("Отработки", exact=True).first.click(timeout=5000)
+                click_otrabotki(page, 8000)
                 page.wait_for_timeout(3000)
             except Exception:
                 print("Вкладка «Отработки» не нажалась")
+                try:
+                    page.screenshot(path="/root/debug.png")
+                except Exception:
+                    pass
 
         cards = collect(page)
         print(f"Найдено карточек: {len(cards)}")
