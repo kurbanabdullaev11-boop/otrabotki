@@ -26,7 +26,7 @@ RUSH_AT = (7, 59, 59)      # во столько первый раз жмёт «
 RUSH_END = (8, 4, 0)       # до сюда крутит цикл
 WINDOW_START = (6, 0, 0)   # с этого времени работает только рывок (sprint), обычные проверки молчат
 RETRY_PAUSE_MS = 400       # пауза между заходами меню -> «Отработки»
-MAX_ATTEMPTS = 3           # попыток записи на одну карточку
+MAX_ATTEMPTS = 6           # попыток записи на одну карточку
 
 JS = """
 () => {
@@ -200,14 +200,14 @@ def dismiss(page):
 def open_otrabotki(page):
     """Выход в главное меню и заход в «Отработки» (так сайт обновляет данные)."""
     try:
-        page.goto(URL, wait_until="domcontentloaded", timeout=4000)
+        page.goto(URL, wait_until="domcontentloaded", timeout=10000)
     except Exception:
         pass  # сайт тормозит, пробуем жать кнопку на том, что успело загрузиться
     dismiss(page)
-    page.get_by_text("Отработки", exact=True).first.click(timeout=3000)
+    page.get_by_text("Отработки", exact=True).first.click(timeout=10000)
 
 
-def wait_cards(page, limit=2.5):
+def wait_cards(page, limit=12):
     end = time.time() + limit
     while time.time() < end:
         try:
@@ -224,29 +224,49 @@ def wait_cards(page, limit=2.5):
 
 def try_register(page, c, rule, live):
     card = page.locator(f'[data-cardidx="{c["idx"]}"]')
-    sel = card.locator("select").first
-    opts = sel.evaluate(
-        "s => [...s.options].map((o, i) => [i, o.text.trim()])", timeout=3000
-    )
-    choice = pick_option(opts, rule.get("debt"))
-    if not choice:
-        return False, "⚠️ Не нашёл подходящую задолженность, запишись сам."
-    idx, label = choice
-    if not live:
-        return False, f"🧪 Пробный режим: записал бы на задолженность «{label}»."
-    before = page.get_by_text("Отменить запись").count()
-    sel.select_option(index=idx, timeout=3000)
-    page.wait_for_timeout(100)
-    dismiss(page)
-    card.get_by_role("button", name=re.compile("Записаться", re.I)).first.click(
-        timeout=3000
-    )
-    end = time.time() + 4
-    while time.time() < end:
-        if page.get_by_text("Отменить запись").count() > before:
-            return True, f"✅ Записал тебя на «{label}»."
-        page.wait_for_timeout(150)
-    return False, "⚠️ Нажал «Записаться», но подтверждения не вижу. Проверь на сайте."
+    step = "поиск карточки"
+    try:
+        label = "без выбора задолженности"
+        idx = None
+        sel = card.locator("select").first
+        if card.locator("select").count():
+            step = "список задолженностей"
+            opts = sel.evaluate(
+                "s => [...s.options].map((o, i) => [i, o.text.trim()])", timeout=8000
+            )
+            choice = pick_option(opts, rule.get("debt"))
+            if not choice:
+                return False, "⚠️ Не нашёл подходящую задолженность, запишись сам."
+            idx, label = choice
+        if not live:
+            return False, f"🧪 Пробный режим: записал бы на задолженность «{label}»."
+        before = page.get_by_text("Отменить запись").count()
+        if idx is not None:
+            step = "выбор задолженности"
+            sel.select_option(index=idx, timeout=8000)
+            page.wait_for_timeout(100)
+        dismiss(page)
+        step = "кнопка «Записаться»"
+        btn = card.locator(
+            "button:has-text('Записаться'), [role=button]:has-text('Записаться'), "
+            "a:has-text('Записаться')"
+        ).first
+        try:
+            btn.click(timeout=8000)
+        except Exception:
+            dismiss(page)
+            btn.click(timeout=3000, force=True)
+        step = "подтверждение записи"
+        end = time.time() + 6
+        while time.time() < end:
+            if page.get_by_text("Отменить запись").count() > before:
+                return True, f"✅ Записал тебя на «{label}»."
+            page.wait_for_timeout(150)
+        return False, "⚠️ Нажал «Записаться», но подтверждения не вижу. Проверь на сайте."
+    except Exception as e:
+        first = (str(e).strip().splitlines() or [""])[0][:120]
+        print(f"  ошибка на шаге «{step}»: {type(e).__name__}: {first}")
+        return False, f"⚠️ Не удалось на шаге «{step}» ({type(e).__name__}). Запишись сам."
 
 
 def rush(page, rules, live, armed):
@@ -279,9 +299,12 @@ def rush(page, rules, live, armed):
                 done, note = False, (
                     f"⚠️ Автозапись не удалась ({type(e).__name__}). Запишись сам."
                 )
-            tg(
-                f"{c['name']}\n{c['date']}, {c['time']}\nауд. {c['room']}\n\n{note}"
-            )
+            if done or attempts[key] >= MAX_ATTEMPTS or not real:
+                tg(
+                    f"{c['name']}\n{c['date']}, {c['time']}\nауд. {c['room']}\n\n{note}"
+                )
+            else:
+                print(f"  попытка {attempts[key]}: {note}")
             if done and is_armed:
                 armed.remove(key)
             if done and not armed:
