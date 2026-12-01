@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import re
@@ -20,11 +21,14 @@ RULES_FILE = "rules.json"
 MSK = ZoneInfo("Europe/Moscow")
 # check = обычная проверка (monitor), rush = утренний рывок (sprint)
 MODE = os.environ.get("MODE", "check")
+# LISTENER=1: на сервере кнопки принимает отдельный процесс (MODE=listen), очередь в queue.json
+LISTENER = os.environ.get("LISTENER") == "1"
+QUEUE_FILE = "queue.json"
 # Окно рывка по московскому времени
 LOGIN_AT = (7, 57, 0)      # во столько бот входит в портфолио
 RUSH_AT = (7, 59, 59)      # во столько первый раз жмёт «Отработки»
 RUSH_END = (8, 4, 0)       # до сюда крутит цикл
-WINDOW_START = (6, 0, 0)   # с этого времени работает только рывок (sprint), обычные проверки молчат
+WINDOW_START = (7, 30, 0)  # с этого времени работает только рывок, обычные проверки молчат
 RETRY_PAUSE_MS = 400       # пауза между заходами меню -> «Отработки»
 MAX_ATTEMPTS = 6           # попыток записи на одну карточку
 
@@ -369,20 +373,111 @@ def wait_with_taps(t, meta):
             time.sleep(min(d, 15))
 
 
+# ---------- очередь на сервере (queue.json) и слушатель кнопок ----------
+
+def queue_update(fn):
+    """Читает и меняет queue.json под замком, чтобы два процесса не мешали друг другу."""
+    with open("queue.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        data = load_json(QUEUE_FILE, {})
+        data.setdefault("armed", [])
+        data.setdefault("buttons", {})
+        fn(data)
+        with open(QUEUE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return data
+
+
+def not_past(key):
+    m = re.search(r"\d{2}\.\d{2}\.\d{4}", key)
+    d = date_key(m.group()) if m else None
+    t = now()
+    return d is None or d >= (t.year, t.month, t.day)
+
+
+def listen():
+    """Работает постоянно: мгновенно принимает нажатия «Записаться» и ставит в очередь."""
+    print("Слушатель кнопок запущен")
+    offset = None
+    while True:
+        params = {"timeout": 25, "allowed_updates": json.dumps(["callback_query"])}
+        if offset is not None:
+            params["offset"] = offset
+        try:
+            updates = tg_api("getUpdates", **params).get("result", [])
+        except Exception as e:
+            print("getUpdates:", type(e).__name__)
+            time.sleep(3)
+            continue
+        for u in updates:
+            offset = u["update_id"] + 1
+            cq = u.get("callback_query") or {}
+            data = cq.get("data", "")
+            if not data.startswith("reg:"):
+                continue
+            if str(cq.get("from", {}).get("id")) != str(TG_CHAT):
+                continue
+            res = {}
+
+            def upd(d, tid=data[4:]):
+                key = d["buttons"].get(tid)
+                res["key"] = key
+                if key and key not in d["armed"]:
+                    d["armed"].append(key)
+                    res["new"] = True
+
+            queue_update(upd)
+            key = res.get("key")
+            try:
+                tg_api(
+                    "answerCallbackQuery",
+                    callback_query_id=cq["id"],
+                    text="В очереди" if key else "Кнопка устарела",
+                )
+            except Exception:
+                pass
+            if res.get("new"):
+                name, date, tm = (key.split("|") + ["", ""])[:3]
+                tg(
+                    f"📌 В очереди: {name}\n{date}, {tm}\n"
+                    "Запишу, как только откроется запись (в 7:59:59)."
+                )
+
+
+def taps(meta):
+    if not LISTENER:
+        process_taps(meta)
+
+
+def wait_login(meta):
+    if LISTENER:
+        wait_until(at(LOGIN_AT))
+    else:
+        wait_with_taps(at(LOGIN_AT), meta)
+
+
 # ---------- основной запуск ----------
 
 def main():
+    if MODE == "listen":
+        listen()
+        return
     cfg = load_json(RULES_FILE, {})
     rules = cfg.get("rules", [])
     live = True  # пробный режим убран: бот всегда записывает по-настоящему
     old = load_json(STATE_FILE, {})
     tried = old.get("__tried__", [])
     suffix = "|live"
-    meta = {
-        "buttons": old.get("__buttons__", {}),
-        "armed": old.get("__armed__", []),
-    }
+    if LISTENER:
+        q = queue_update(lambda d: d.update(armed=[k for k in d["armed"] if not_past(k)]))
+        meta = {"buttons": dict(q["buttons"]), "armed": list(q["armed"])}
+    else:
+        meta = {
+            "buttons": old.get("__buttons__", {}),
+            "armed": old.get("__armed__", []),
+        }
     armed = meta["armed"]
+    armed_start = list(armed)
 
     t0 = now()
     in_window = False
@@ -395,15 +490,15 @@ def main():
         print("Окно рывка: обычную проверку пропускаю")
         return
 
-    process_taps(meta)
+    taps(meta)
     if in_window and now() < at(LOGIN_AT):
-        wait_with_taps(at(LOGIN_AT), meta)
+        wait_login(meta)
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": 1280, "height": 900})
         login(page)
-        process_taps(meta)
+        taps(meta)
 
         if MODE == "rush" and (rules or armed):
             rush(page, rules, live, armed)
@@ -460,6 +555,8 @@ def main():
                 tid = f"{stamp}_{n}"
                 n += 1
                 meta["buttons"][tid] = key
+                if LISTENER:
+                    queue_update(lambda d, t=tid, k=key: d["buttons"].update({t: k}))
                 buttons = [{"text": "✅ Записаться", "callback_data": f"reg:{tid}"}]
             for i in range(1 if done else 5):
                 tg(msg, buttons)
@@ -469,10 +566,23 @@ def main():
     tried = [t for t in tried if t.rsplit("|", 1)[0] in cards]
     data = {k: c["free"] for k, c in cards.items()}
     data["__tried__"] = tried
-    data["__armed__"] = [k for k in armed if k in cards]
-    data["__buttons__"] = {
-        t: k for t, k in meta["buttons"].items() if k in cards
-    }
+    if LISTENER:
+        registered = set(armed_start) - set(armed)
+
+        def finish(d):
+            d["armed"] = [k for k in d["armed"] if k not in registered and not_past(k)]
+            d["buttons"] = {
+                t: k
+                for t, k in d["buttons"].items()
+                if k in cards or k in d["armed"]
+            }
+
+        queue_update(finish)
+    else:
+        data["__armed__"] = [k for k in armed if k in cards]
+        data["__buttons__"] = {
+            t: k for t, k in meta["buttons"].items() if k in cards
+        }
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
