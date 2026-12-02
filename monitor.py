@@ -35,6 +35,7 @@ MAX_ATTEMPTS = 6           # попыток записи на одну карт�
 JS = """
 () => {
   const has = t => /Записано\\s*\\d+\\s*из\\s*\\d+/.test(t) && /\\d{2}\\.\\d{2}\\.\\d{4}/.test(t);
+  const count = t => (t.match(/Записано\\s*\\d+\\s*из\\s*\\d+/g) || []).length;
   const out = [];
   let i = 0;
   for (const el of document.querySelectorAll('div, section, article, li')) {
@@ -44,8 +45,13 @@ JS = """
       if (has(c.innerText || '')) { inner = true; break; }
     }
     if (!inner) {
-      el.setAttribute('data-cardidx', String(i));
-      out.push([i, el.innerText]);
+      let root = el;
+      while (root.parentElement && root.parentElement !== document.body &&
+             count(root.parentElement.innerText || '') === 1) {
+        root = root.parentElement;
+      }
+      root.setAttribute('data-cardidx', String(i));
+      out.push([i, root.innerText]);
       i++;
     }
   }
@@ -163,7 +169,9 @@ def pick_option(options, how):
     real = [(i, l) for i, l in options if l.strip() and "Выберите" not in l]
     if not real:
         return None
-    how = (how or "oldest").strip()
+    how = (how or "first").strip()
+    if how.lower() == "first":
+        return real[0]
     if how.lower() in ("oldest", "newest"):
         dated = [(date_key(l), i, l) for i, l in real if date_key(l)]
         if dated:
@@ -293,6 +301,22 @@ def wait_cards(page, limit=12):
 
 # ---------- запись ----------
 
+def find_register_button(card):
+    b = card.locator(
+        "button:has-text('Записаться'), [role=button]:has-text('Записаться'), "
+        "a:has-text('Записаться')"
+    )
+    if b.count():
+        return b.first
+    return card.locator("button").filter(
+        has_not_text=re.compile("закрыта|Отменить", re.I)
+    ).first
+
+
+def is_closed(c):
+    return "закрыта" in c["text"].lower()
+
+
 def try_register(page, c, rule, live):
     card = page.locator(f'[data-cardidx="{c["idx"]}"]')
     step = "поиск карточки"
@@ -300,28 +324,31 @@ def try_register(page, c, rule, live):
         label = "без выбора задолженности"
         idx = None
         sel = card.locator("select").first
-        if card.locator("select").count():
-            step = "список задолженностей"
-            opts = sel.evaluate(
-                "s => [...s.options].map((o, i) => [i, o.text.trim()])", timeout=8000
-            )
-            choice = pick_option(opts, rule.get("debt"))
-            if not choice:
-                return False, "⚠️ Не нашёл подходящую задолженность, запишись сам."
-            idx, label = choice
+        step = "список задолженностей"
+        if not card.locator("select").count():
+            return False, "⚠️ Не нашёл список задолженностей, «Записаться» не нажимал."
+        opts = sel.evaluate(
+            "s => [...s.options].map((o, i) => [i, o.text.trim()])", timeout=8000
+        )
+        choice = pick_option(opts, "first")
+        if not choice:
+            return False, "⚠️ В списке нет задолженностей, «Записаться» не нажимал."
+        idx, label = choice
         if not live:
             return False, f"🧪 Пробный режим: записал бы на задолженность «{label}»."
         before = page.get_by_text("Отменить запись").count()
-        if idx is not None:
-            step = "выбор задолженности"
-            sel.select_option(index=idx, timeout=8000)
-            page.wait_for_timeout(100)
+        step = "выбор задолженности"
+        sel.select_option(index=idx, timeout=8000)
+        page.wait_for_timeout(100)
+        chosen = sel.evaluate(
+            "s => s.options[s.selectedIndex] ? s.options[s.selectedIndex].text.trim() : ''",
+            timeout=5000,
+        )
+        if not chosen or "Выберите" in chosen:
+            return False, "⚠️ Задолженность не выбралась, «Записаться» не нажимал."
         dismiss(page)
         step = "кнопка «Записаться»"
-        btn = card.locator(
-            "button:has-text('Записаться'), [role=button]:has-text('Записаться'), "
-            "a:has-text('Записаться')"
-        ).first
+        btn = find_register_button(card)
         try:
             btn.click(timeout=8000)
         except Exception:
@@ -369,7 +396,7 @@ def rush(page, rules, live, armed):
             page.wait_for_timeout(RETRY_PAUSE_MS)
             continue
         for key, c in cards.items():
-            if c["free"] <= 0 or "Отменить запись" in c["text"]:
+            if c["free"] <= 0 or "Отменить запись" in c["text"] or is_closed(c):
                 continue
             is_armed = key in armed
             rule = {} if is_armed else match_rule(c, rules)
@@ -619,17 +646,15 @@ def run_test():
                     opts = sel.evaluate(
                         "s => [...s.options].map((o, i) => [i, o.text.trim()])", timeout=8000
                     )
-                    choice = pick_option(opts, rule.get("debt"))
+                    choice = pick_option(opts, "first")
                     if choice:
                         idx, label = choice
                         sel.select_option(index=idx, timeout=8000)
                         page.wait_for_timeout(500)
                     else:
                         label = "подходящую задолженность не нашёл"
-                btn = card.locator(
-                    "button:has-text('Записаться'), [role=button]:has-text('Записаться'), "
-                    "a:has-text('Записаться')"
-                ).first
+                btns = [t.strip() for t in card.locator("button").all_inner_texts()]
+                btn = find_register_button(card)
                 has_btn = btn.count() > 0
                 if has_btn:
                     btn.evaluate("el => { el.style.outline = '4px solid #ff1744'; }")
@@ -639,7 +664,8 @@ def run_test():
                     "/tmp/t3.png",
                     f"3/3 Нашёл: {target['name']}, {target['date']} {target['time']} "
                     f"({why}). Свободно: {target['free']}. Задолженность: «{label}». "
-                    f"Кнопка «Записаться»: {'есть (красная рамка)' if has_btn else 'не найдена'}. "
+                    f"Кнопки в карточке: {btns}. "
+                    f"Нужная кнопка: {'найдена (красная рамка)' if has_btn else 'не найдена'}. "
                     "Я её НЕ нажимал.",
                 )
         except Exception as e:
@@ -728,6 +754,7 @@ def main():
                 rule is not None
                 and tkey not in tried
                 and "Отменить запись" not in c["text"]
+                and not is_closed(c)
             ):
                 tried.append(tkey)
                 try:
