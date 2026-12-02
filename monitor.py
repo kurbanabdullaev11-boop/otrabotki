@@ -536,11 +536,125 @@ def wait_login(meta):
         wait_with_taps(at(LOGIN_AT), meta)
 
 
+# ---------- тест меню: присылает скриншоты в Telegram ----------
+
+def tg_photo(path, caption=""):
+    boundary = "----bot" + str(int(time.time() * 1000))
+
+    def part(name, value):
+        return (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+        ).encode()
+
+    with open(path, "rb") as f:
+        img = f.read()
+    body = part("chat_id", TG_CHAT) + part("caption", caption)
+    body += (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+        'filename="shot.png"\r\nContent-Type: image/png\r\n\r\n'
+    ).encode() + img + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    urllib.request.urlopen(req, timeout=60).read()
+
+
+def run_test():
+    """Входит, открывает меню, жмёт «Отработки» и присылает два скриншота."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        login(page)
+        page.goto(URL, wait_until="domcontentloaded", timeout=15000)
+        dismiss(page)
+        ok = prepare_menu(page)
+        page.screenshot(path="/tmp/t1.png")
+        tg_photo("/tmp/t1.png", f"1/3 Меню подготовлено: {'да' if ok else 'НЕТ'}")
+        try:
+            click_otrabotki(page, 10000)
+            page.wait_for_timeout(3000)
+            n = len(collect(page))
+            msg = f"2/3 После нажатия «Отработки»: карточек {n}"
+        except Exception as e:
+            msg = f"2/3 «Отработки» не нажались ({type(e).__name__})"
+        page.screenshot(path="/tmp/t2.png")
+        tg_photo("/tmp/t2.png", msg)
+
+        # 3/3: поиск нужной отработки и выбор задолженности (БЕЗ нажатия «Записаться»)
+        try:
+            rules = load_json(RULES_FILE, {}).get("rules", [])
+            armed = queue_update(lambda d: None)["armed"] if LISTENER else []
+            cards = collect(page)
+            target, why, rule = None, "", {}
+            for key, c in cards.items():
+                if c["free"] > 0 and key in armed:
+                    target, why, rule = c, "из очереди (кнопка в Telegram)", {}
+                    break
+            if not target:
+                for key, c in cards.items():
+                    r = match_rule(c, rules) if c["free"] > 0 else None
+                    if r is not None:
+                        target, why, rule = c, "по правилу из rules.json", r
+                        break
+            if not target:
+                for key, c in cards.items():
+                    if c["free"] > 0:
+                        target, why, rule = c, "просто первая со свободным местом (для примера)", {}
+                        break
+            if not target and cards:
+                target, why, rule = list(cards.values())[0], "свободных мест нет, беру первую (для примера)", {}
+            if not target:
+                tg("3/3 Карточек не нашёл, показывать нечего.")
+            else:
+                card = page.locator(f'[data-cardidx="{target["idx"]}"]')
+                card.scroll_into_view_if_needed(timeout=5000)
+                card.evaluate(
+                    "el => { el.style.outline = '4px solid #00e676'; el.style.outlineOffset = '2px'; }"
+                )
+                label = "выбора задолженности у карточки нет"
+                if card.locator("select").count():
+                    sel = card.locator("select").first
+                    opts = sel.evaluate(
+                        "s => [...s.options].map((o, i) => [i, o.text.trim()])", timeout=8000
+                    )
+                    choice = pick_option(opts, rule.get("debt"))
+                    if choice:
+                        idx, label = choice
+                        sel.select_option(index=idx, timeout=8000)
+                        page.wait_for_timeout(500)
+                    else:
+                        label = "подходящую задолженность не нашёл"
+                btn = card.locator(
+                    "button:has-text('Записаться'), [role=button]:has-text('Записаться'), "
+                    "a:has-text('Записаться')"
+                ).first
+                has_btn = btn.count() > 0
+                if has_btn:
+                    btn.evaluate("el => { el.style.outline = '4px solid #ff1744'; }")
+                page.wait_for_timeout(300)
+                page.screenshot(path="/tmp/t3.png")
+                tg_photo(
+                    "/tmp/t3.png",
+                    f"3/3 Нашёл: {target['name']}, {target['date']} {target['time']} "
+                    f"({why}). Свободно: {target['free']}. Задолженность: «{label}». "
+                    f"Кнопка «Записаться»: {'есть (красная рамка)' if has_btn else 'не найдена'}. "
+                    "Я её НЕ нажимал.",
+                )
+        except Exception as e:
+            tg(f"3/3 Не получилось показать выбор ({type(e).__name__}).")
+        browser.close()
+
+
 # ---------- основной запуск ----------
 
 def main():
     if MODE == "listen":
         listen()
+        return
+    if MODE == "test":
+        run_test()
         return
     cfg = load_json(RULES_FILE, {})
     rules = cfg.get("rules", [])
