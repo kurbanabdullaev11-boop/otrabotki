@@ -430,6 +430,16 @@ def try_register(page, c, rule, live):
         click_started = time.perf_counter()
         btn.click(timeout=8000)
         clicked_at = time.perf_counter()
+        if MODE == "rush":
+            clicked_wall = now()
+            opening = at(RUSH_AT)
+            elapsed = (clicked_wall - opening).total_seconds()
+            print(
+                f"⏱ НАЖАТИЕ «Записаться»: click() завершён в "
+                f"{clicked_wall.time().isoformat(timespec='milliseconds')} МСК; "
+                f"от {opening:%H:%M:%S} МСК={elapsed:.3f}с",
+                flush=True,
+            )
         step = "подтверждение записи"
         cancel_label = re.compile(r"^\s*Отменить запись(?:\s|$)", re.I)
         try:
@@ -452,14 +462,40 @@ def try_register(page, c, rule, live):
         return False, f"⚠️ Не удалось на шаге «{step}» ({type(e).__name__}). Запишись сам."
 
 
-def sync_armed(armed):
-    """Если отработку убрали кнопкой, бот перестаёт её ждать."""
+def sync_armed(armed, watched=None):
+    """Подхватывает и добавления, и отмены в том порядке, как их принял Telegram."""
     if LISTENER:
-        cur = load_json(QUEUE_FILE, {}).get("armed", [])
-        armed[:] = [k for k in armed if k in cur]
+        armed[:] = queue_update()["armed"]
+    if watched is not None:
+        watched.update(dict.fromkeys(armed))
 
 
-def _rush(page, rules, live, armed, notify):
+def complete_armed(armed, key):
+    if LISTENER:
+        def finish(data):
+            if key in data["armed"]:
+                data["armed"].remove(key)
+
+        armed[:] = queue_update(finish)["armed"]
+    else:
+        armed.remove(key)
+
+
+def next_booking(cards, armed, rules, attempts, completed):
+    for key in dict.fromkeys((*armed, *cards)):
+        c = cards.get(key)
+        if c is None or key in completed or attempts.get(key, 0) >= MAX_ATTEMPTS:
+            continue
+        if c["free"] <= 0 or "Отменить запись" in c["text"] or is_closed(c):
+            continue
+        manual = key in armed
+        rule = {} if manual else match_rule(c, rules)
+        if rule is not None:
+            return key, c, rule, manual
+    return None
+
+
+def _rush(page, rules, live, armed, notify, watched=None):
     """Открывает «Отработки» в RUSH_AT и ищет места до RUSH_END."""
     # заранее: главная страница и открытое меню
     dashboard_url = URL
@@ -474,14 +510,19 @@ def _rush(page, rules, live, armed, notify):
     wait_until(at(RUSH_AT))
     deadline = at(RUSH_END)
     attempts = {}
+    completed = set()
     loops = 0
     first = True
     section_url = None
     while now() < deadline:
-        loops += 1
-        sync_armed(armed)
+        sync_armed(armed, watched)
         if not armed and not rules:
-            return
+            if not LISTENER:
+                return
+            if not first:
+                time.sleep(0.1)
+                continue
+        loops += 1
         try:
             timing_start = time.perf_counter() if first else None
             if first:
@@ -504,13 +545,14 @@ def _rush(page, rules, live, armed, notify):
             print(f"  заход {loops}: {type(e).__name__}")
             page.wait_for_timeout(RETRY_PAUSE_MS)
             continue
-        for key, c in cards.items():
-            if c["free"] <= 0 or "Отменить запись" in c["text"] or is_closed(c):
-                continue
-            is_armed = key in armed
-            rule = {} if is_armed else match_rule(c, rules)
-            if rule is None or attempts.get(key, 0) >= MAX_ATTEMPTS:
-                continue
+        remaining = cards.copy()
+        while remaining and now() < deadline:
+            sync_armed(armed, watched)
+            candidate = next_booking(remaining, armed, rules, attempts, completed)
+            if candidate is None:
+                break
+            key, c, rule, is_armed = candidate
+            del remaining[key]
             attempts[key] = attempts.get(key, 0) + 1
             real = live or is_armed
             started_at = time.perf_counter()
@@ -527,11 +569,17 @@ def _rush(page, rules, live, armed, notify):
                 )
             else:
                 print(f"  попытка {attempts[key]}: {note}")
-            if done and is_armed:
-                armed.remove(key)
+            if done:
+                completed.add(key)
+                if is_armed:
+                    complete_armed(armed, key)
             if done and not armed:
-                print(f"Рывок завершён, заходов: {loops}")
-                return
+                if not LISTENER:
+                    print(f"Рывок завершён, заходов: {loops}")
+                    return
+                # После успеха продолжаем принимать новые заявки в этом же окне.
+                rules = []
+                break
             if not real:
                 print(f"Рывок (пробный) завершён, заходов: {loops}")
                 return
@@ -556,10 +604,10 @@ def report(page, keys):
 
 
 def rush(page, rules, live, armed):
-    keys = list(armed)
+    keys = dict.fromkeys(armed)
     try:
         with ThreadPoolExecutor(max_workers=1) as telegram:
-            _rush(page, rules, live, armed, lambda message: telegram.submit(tg, message))
+            _rush(page, rules, live, armed, lambda message: telegram.submit(tg, message), keys)
     finally:
         try:
             report(page, keys)
@@ -621,16 +669,23 @@ def wait_with_taps(t, meta):
 
 # ---------- очередь на сервере (queue.json) и слушатель кнопок ----------
 
-def queue_update(fn):
-    """Читает и меняет queue.json под замком, чтобы два процесса не мешали друг другу."""
+def queue_update(fn=None):
+    """Читает согласованный снимок очереди или меняет её под тем же замком."""
     with open("queue.lock", "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        data = load_json(QUEUE_FILE, {})
+        fcntl.flock(lk, fcntl.LOCK_SH if fn is None else fcntl.LOCK_EX)
+        try:
+            with open(QUEUE_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            data = {}
         data.setdefault("armed", [])
         data.setdefault("buttons", {})
-        fn(data)
-        with open(QUEUE_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        if fn is not None:
+            fn(data)
+            temp_path = f"{QUEUE_FILE}.tmp"
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(temp_path, QUEUE_FILE)
         return data
 
 
@@ -741,7 +796,6 @@ def main():
             "armed": old.get("__armed__", []),
         }
     armed = meta["armed"]
-    armed_start = list(armed)
 
     t0 = now()
     in_window = False
@@ -764,7 +818,7 @@ def main():
         login(page)
         taps(meta)
 
-        if MODE == "rush" and (rules or armed):
+        if MODE == "rush" and (LISTENER or rules or armed):
             rush(page, rules, live, armed)
         else:
             try:
@@ -777,6 +831,7 @@ def main():
                 except Exception:
                     pass
 
+        sync_armed(armed)
         cards = collect(page)
         print(f"Найдено карточек: {len(cards)}")
         if not cards:
@@ -786,7 +841,10 @@ def main():
 
         stamp = str(int(time.time()) % 100000)
         n = 0
-        for key, c in list(cards.items()):
+        for key in dict.fromkeys((*armed, *cards)):
+            if key not in cards:
+                continue
+            c = cards[key]
             if c["free"] <= 0:
                 continue
             transition = old.get(key, 0) == 0
@@ -810,7 +868,7 @@ def main():
                         "Запишись сам."
                     )
                 if done and key in armed:
-                    armed.remove(key)
+                    complete_armed(armed, key)
             if not (transition or note):
                 continue
             msg = (
@@ -837,10 +895,8 @@ def main():
     data = {k: c["free"] for k, c in cards.items()}
     data["__tried__"] = tried
     if LISTENER:
-        registered = set(armed_start) - set(armed)
-
         def finish(d):
-            d["armed"] = [k for k in d["armed"] if k not in registered and not_past(k)]
+            d["armed"] = [k for k in d["armed"] if not_past(k)]
             d["buttons"] = {
                 t: k
                 for t, k in d["buttons"].items()
