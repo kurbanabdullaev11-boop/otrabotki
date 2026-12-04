@@ -1,0 +1,12 @@
+/state.json
+/queue.json
+/state.json.tmp
+/queue.json.tmp
+*.lock
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+*.pyc
+debug.png
