@@ -220,11 +220,11 @@ def pick_option(options, how):
     if how.lower() == "first":
         return real[0]
     if how.lower() in ("oldest", "newest"):
-        dated = [(date_key(l), i, l) for i, l in real if date_key(l)]
+        dated = [(date, i, l) for i, l in real if (date := date_key(l)) is not None]
         if dated:
             dated.sort(reverse=(how.lower() == "newest"))
             return dated[0][1], dated[0][2]
-        return real[0]
+        return None
     for i, l in real:
         if how.lower() in l.lower():
             return i, l
@@ -233,14 +233,32 @@ def pick_option(options, how):
 
 # ---------- вход, меню, всплывающие окна ----------
 
-def login(page):
-    page.goto(URL, wait_until="networkidle")
-    page.locator("input[type=password]").first.fill(PASSWORD)
-    page.locator(
-        "input:not([type=password]):not([type=hidden]):not([type=checkbox])"
-    ).first.fill(LOGIN)
-    page.get_by_role("button", name="Войти").first.click()
-    page.wait_for_timeout(5000)
+class PortalLoginError(RuntimeError):
+    """Личный кабинет не подтвердил готовность после входа."""
+
+
+def login(page, timeout=30_000):
+    deadline = time.monotonic() + timeout / 1000
+
+    def time_left():
+        return max(1, int((deadline - time.monotonic()) * 1000))
+
+    try:
+        page.goto(URL, wait_until="domcontentloaded", timeout=time_left())
+        password = page.locator("input[type=password]:visible").first
+        password.fill(PASSWORD, timeout=time_left())
+        page.locator(
+            "input:not([type=password]):not([type=hidden]):not([type=checkbox]):visible"
+        ).first.fill(LOGIN, timeout=time_left())
+        page.get_by_role("button", name="Войти").first.click(timeout=time_left())
+        password.wait_for(state="hidden", timeout=time_left())
+        if prepare_menu(page, timeout=time_left()):
+            return
+    except PlaywrightError:
+        pass
+    raise PortalLoginError(
+        "Не удалось подтвердить вход в личный кабинет. Проверь доступ к порталу и настройки входа."
+    )
 
 
 def dismiss(page):
@@ -406,9 +424,9 @@ def try_register(page, c, rule, live):
             return True, "✅ На эту отработку уже есть запись."
         if current["options"] is None:
             return False, "⚠️ Не нашёл список задолженностей, «Записаться» не нажимал."
-        choice = pick_option(current["options"], "first")
+        choice = pick_option(current["options"], rule.get("debt", "first"))
         if not choice:
-            return False, "⚠️ В списке нет задолженностей, «Записаться» не нажимал."
+            return False, "⚠️ Не нашёл задолженность по правилу, «Записаться» не нажимал."
         idx, label = choice
         if not live:
             return False, f"🧪 Пробный режим: записал бы на задолженность «{label}»."
@@ -419,9 +437,8 @@ def try_register(page, c, rule, live):
           label: s.options[s.selectedIndex]?.text.trim() ?? '',
           text: s.closest('article[data-session-id], [data-cardidx]')?.innerText ?? '',
         })""", timeout=5000)
-        chosen = selected["label"]
-        if not chosen or "Выберите" in chosen:
-            return False, "⚠️ Задолженность не выбралась, «Записаться» не нажимал."
+        if selected["label"] != label:
+            return False, "⚠️ Нужная задолженность не выбралась, «Записаться» не нажимал."
         before = BOOKING_COUNT.search(selected["text"] or current["text"])
         step = "кнопка «Записаться»"
         btn = card.locator(":is(button, [role=button], a):visible").filter(
@@ -554,21 +571,23 @@ def _rush(page, rules, live, armed, notify, watched=None):
             key, c, rule, is_armed = candidate
             del remaining[key]
             attempts[key] = attempts.get(key, 0) + 1
-            real = live or is_armed
             started_at = time.perf_counter()
             try:
-                done, note = try_register(page, c, rule, real)
+                done, note = try_register(page, c, rule, live)
             except Exception as e:
                 done, note = False, (
                     f"⚠️ Автозапись не удалась ({type(e).__name__}). Запишись сам."
                 )
             print(f"⏱ Попытка {attempts[key]}: {time.perf_counter()-started_at:.3f}с")
-            if done or attempts[key] >= MAX_ATTEMPTS or not real:
+            if done or attempts[key] >= MAX_ATTEMPTS or not live:
                 notify(
                     f"{c['name']}\n{c['date']}, {c['time']}\nауд. {c['room']}\n\n{note}"
                 )
             else:
                 print(f"  попытка {attempts[key]}: {note}")
+            if not live:
+                print("Рывок (пробный) завершён, заходов:", loops)
+                return
             if done:
                 completed.add(key)
                 if is_armed:
@@ -580,9 +599,6 @@ def _rush(page, rules, live, armed, notify, watched=None):
                 # После успеха продолжаем принимать новые заявки в этом же окне.
                 rules = []
                 break
-            if not real:
-                print(f"Рывок (пробный) завершён, заходов: {loops}")
-                return
         page.wait_for_timeout(RETRY_PAUSE_MS)
     print(f"Рывок закончился по времени, заходов: {loops}")
 
@@ -604,6 +620,9 @@ def report(page, keys):
 
 
 def rush(page, rules, live, armed):
+    if not live:
+        _rush(page, rules, False, armed, print)
+        return
     keys = dict.fromkeys(armed)
     try:
         with ThreadPoolExecutor(max_workers=1) as telegram:
@@ -649,7 +668,7 @@ def process_taps(meta):
         name, date, tm = (key.split("|") + ["", ""])[:3]
         tg(
             f"📌 В очереди: {name}\n{date}, {tm}\n"
-            "Запишу, как только откроется запись (в 7:59:59)."
+            f"Попробую записать с {at(RUSH_AT):%H:%M:%S} МСК."
         )
     if last is not None:
         try:
@@ -753,7 +772,7 @@ def listen():
             if res.get("new"):
                 tg(
                     f"📌 В очереди: {name}\n{date}, {tm}\n"
-                    "Запишу, как только откроется запись (в 7:59:59).",
+                    f"Попробую записать с {at(RUSH_AT):%H:%M:%S} МСК.",
                     [{"text": "❌ Убрать из очереди", "callback_data": f"unreg:{tid0}"}],
                 )
             elif res.get("removed"):
@@ -778,25 +797,28 @@ def wait_login(meta):
 # ---------- основной запуск ----------
 
 def main():
+    dry_run = os.environ.get("DRY_RUN", "0")
+    if dry_run not in ("0", "1"):
+        raise SystemExit("Укажите DRY_RUN=0 для обычной работы или DRY_RUN=1 для проверки.")
     if MODE == "listen":
+        if dry_run == "1":
+            raise SystemExit("DRY_RUN доступен для MODE=check и MODE=rush.")
         listen()
         return
-    cfg = load_json(RULES_FILE, {})
-    rules = cfg.get("rules", [])
-    live = True  # пробный режим убран: бот всегда записывает по-настоящему
-    old = load_json(STATE_FILE, {})
-    tried = old.get("__tried__", [])
-    suffix = "|live"
-    if LISTENER:
-        q = queue_update(lambda d: d.update(armed=[k for k in d["armed"] if not_past(k)]))
-        meta = {"buttons": dict(q["buttons"]), "armed": list(q["armed"])}
-    else:
-        meta = {
-            "buttons": old.get("__buttons__", {}),
-            "armed": old.get("__armed__", []),
-        }
-    armed = meta["armed"]
+    if dry_run == "1":
+        run_check_or_rush(False)
+        return
+    with open("state.lock", "a") as lock:
+        flags = fcntl.LOCK_EX if MODE == "rush" else fcntl.LOCK_EX | fcntl.LOCK_NB
+        try:
+            fcntl.flock(lock, flags)
+        except BlockingIOError:
+            print("Пропускаю проверку: другой процесс бота уже работает.")
+            return
+        run_check_or_rush(True)
 
+
+def run_check_or_rush(live):
     t0 = now()
     in_window = False
     if MODE == "rush":
@@ -808,28 +830,50 @@ def main():
         print("Окно рывка: обычную проверку пропускаю")
         return
 
-    taps(meta)
+    rules = load_json(RULES_FILE, {}).get("rules", [])
+    old = load_json(STATE_FILE, {})
+    tried = old.get("__tried__", [])
+    if LISTENER:
+        if live:
+            q = queue_update(lambda d: d.update(armed=[k for k in d["armed"] if not_past(k)]))
+        else:
+            q = queue_update()
+        meta = {"buttons": dict(q["buttons"]), "armed": list(q["armed"])}
+    else:
+        meta = {
+            "buttons": old.get("__buttons__", {}),
+            "armed": old.get("__armed__", []),
+        }
+    armed = meta["armed"]
+
+    if live:
+        taps(meta)
     if in_window and now() < at(LOGIN_AT):
-        wait_login(meta)
+        if live:
+            wait_login(meta)
+        else:
+            wait_until(at(LOGIN_AT))
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": 1280, "height": 900})
-        login(page)
-        taps(meta)
+        try:
+            login(page)
+        except PortalLoginError as exc:
+            raise SystemExit(str(exc)) from None
+        if live:
+            taps(meta)
 
         if MODE == "rush" and (LISTENER or rules or armed):
             rush(page, rules, live, armed)
+            if not live:
+                return
         else:
             try:
                 click_otrabotki(page, 8000)
-                page.wait_for_timeout(3000)
+                wait_cards(page, 8)
             except Exception:
                 print("Вкладка «Отработки» не нажалась")
-                try:
-                    page.screenshot(path="/root/debug.png")
-                except Exception:
-                    pass
 
         sync_armed(armed)
         cards = collect(page)
@@ -850,7 +894,7 @@ def main():
             transition = old.get(key, 0) == 0
             armed_now = key in armed and now() >= at(RUSH_AT)
             rule = {} if armed_now else match_rule(c, rules)
-            tkey = key + ("|armed" if armed_now else suffix)
+            tkey = key + ("|armed" if armed_now else "|live")
             note, done = "", False
             if (
                 rule is not None
@@ -861,14 +905,18 @@ def main():
                 tried.append(tkey)
                 try:
                     fresh = collect(page).get(key, c)
-                    done, note = try_register(page, fresh, rule, live or armed_now)
+                    done, note = try_register(page, fresh, rule, live)
                 except Exception as e:
                     note = (
                         f"⚠️ Автозапись не удалась ({type(e).__name__}). "
                         "Запишись сам."
                     )
-                if done and key in armed:
+                if live and done and key in armed:
                     complete_armed(armed, key)
+            if not live:
+                if note:
+                    print(note)
+                continue
             if not (transition or note):
                 continue
             msg = (
@@ -891,6 +939,8 @@ def main():
             tg(msg, buttons)
         browser.close()
 
+    if not live:
+        return
     tried = [t for t in tried if t.rsplit("|", 1)[0] in cards]
     data = {k: c["free"] for k, c in cards.items()}
     data["__tried__"] = tried
@@ -909,8 +959,10 @@ def main():
         data["__buttons__"] = {
             t: k for t, k in meta["buttons"].items() if k in cards
         }
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    temp_path = f"{STATE_FILE}.tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(temp_path, STATE_FILE)
 
 
 if __name__ == "__main__":

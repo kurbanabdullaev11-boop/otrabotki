@@ -97,7 +97,8 @@ class RushBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("clicks"), ["Записаться"])
 
     def book_fixture_card(
-        self, booked_after, other_card_confirms_first=False, booked_after_selection=None
+        self, booked_after, other_card_confirms_first=False, booked_after_selection=None,
+        rule=None, live=True,
     ):
         self.page.set_content("""
             <article data-session-id="fixture-1">
@@ -105,7 +106,8 @@ class RushBrowserTests(unittest.TestCase):
                 <p>Записано 2 из 10</p>
                 <select>
                     <option>Выберите задолженность</option>
-                    <option>Учебная дисциплина</option>
+                    <option value="recent">Учебная дисциплина 09.12.2030</option>
+                    <option value="oldest">Учебная дисциплина 02.12.2030</option>
                 </select>
                 <button>Записаться</button>
             </article>
@@ -123,6 +125,7 @@ class RushBrowserTests(unittest.TestCase):
                 }
             });
             card.querySelector('button').addEventListener('click', () => {
+                window.submittedDebt = card.querySelector('select').value;
                 if (otherCardConfirmsFirst) {
                     document.querySelector('[data-session-id="fixture-2"] button')
                         .textContent = 'Отменить запись';
@@ -138,7 +141,27 @@ class RushBrowserTests(unittest.TestCase):
             });
         }""", [booked_after, other_card_confirms_first, booked_after_selection])
         card = monitor.collect(self.page)["Учебная дисциплина|10.12.2030|09:00 – 10:00"]
-        return monitor.try_register(self.page, card, {}, live=True)
+        return monitor.try_register(self.page, card, rule or {}, live=live)
+
+    def test_trial_reports_the_chosen_debt_without_submitting(self):
+        registered, note = self.book_fixture_card(3, rule={"debt": "oldest"}, live=False)
+
+        self.assertFalse(registered)
+        self.assertIn("02.12.2030", note)
+        self.assertIsNone(self.page.evaluate("window.submittedDebt ?? null"))
+
+    def test_registration_submits_the_oldest_debt_when_requested(self):
+        registered, _ = self.book_fixture_card(3, rule={"debt": "oldest"})
+
+        self.assertTrue(registered)
+        self.assertEqual(self.page.evaluate("window.submittedDebt"), "oldest")
+
+    def test_registration_does_not_click_when_the_configured_debt_is_absent(self):
+        registered, note = self.book_fixture_card(3, rule={"debt": "Не найденная дисциплина"})
+
+        self.assertFalse(registered)
+        self.assertIn("не нашёл задолженность по правилу", note.lower())
+        self.assertIsNone(self.page.evaluate("window.submittedDebt ?? null"))
 
     def test_registration_reports_one_new_position_after_card_rerender(self):
         registered, note = self.book_fixture_card(3)
