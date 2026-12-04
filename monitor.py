@@ -5,9 +5,11 @@ import re
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 URL = "https://portfolio.ncsa.ru/?tab=dashboard"
@@ -57,6 +59,32 @@ JS = """
   }
   return out;
 }
+"""
+
+WAIT_CARDS_JS = f"""
+timeout => new Promise(resolve => {{
+  const collect = {JS};
+  const initial = collect();
+  if (initial.length) {{
+    resolve(initial);
+    return;
+  }}
+
+  const finish = rows => {{
+    clearTimeout(timer);
+    observer.disconnect();
+    resolve(rows);
+  }};
+  const observer = new MutationObserver(() => {{
+    const rows = collect();
+    if (rows.length) finish(rows);
+  }});
+  observer.observe(document, {{
+    subtree: true, childList: true, characterData: true,
+    attributes: true, attributeFilter: ['class', 'hidden', 'style']
+  }});
+  const timer = setTimeout(() => finish([]), timeout);
+}})
 """
 
 
@@ -136,9 +164,9 @@ def parse(text):
     }
 
 
-def collect(page):
+def parse_cards(rows):
     cards = {}
-    for idx, t in page.evaluate(JS):
+    for idx, t in rows:
         try:
             c = parse(t)
             c["idx"] = idx
@@ -146,6 +174,10 @@ def collect(page):
         except Exception as e:
             print("  ошибка разбора:", e)
     return cards
+
+
+def collect(page):
+    return parse_cards(page.evaluate(JS))
 
 
 def match_rule(c, rules):
@@ -290,31 +322,25 @@ def open_otrabotki(page):
 
 
 def wait_cards(page, limit=12):
-    end = time.time() + limit
-    while time.time() < end:
+    end = time.monotonic() + limit
+    while (remaining := end - time.monotonic()) > 0:
         try:
-            cards = collect(page)
+            rows = page.evaluate(WAIT_CARDS_JS, max(1, round(remaining * 1000)))
+            if not rows:
+                return {}
+            cards = parse_cards(rows)
             if cards:
                 return cards
-        except Exception:
-            pass
-        page.wait_for_timeout(30)
+        except PlaywrightError:
+            if page.is_closed():
+                return {}
+        remaining_ms = (end - time.monotonic()) * 1000
+        if remaining_ms > 0:
+            page.wait_for_timeout(min(30, remaining_ms))
     return {}
 
 
 # ---------- запись ----------
-
-def find_register_button(card):
-    b = card.locator(
-        "button:has-text('Записаться'), [role=button]:has-text('Записаться'), "
-        "a:has-text('Записаться')"
-    )
-    if b.count():
-        return b.first
-    return card.locator("button").filter(
-        has_not_text=re.compile("закрыта|Отменить", re.I)
-    ).first
-
 
 def is_closed(c):
     return "закрыта" in c["text"].lower()
@@ -349,12 +375,10 @@ def try_register(page, c, rule, live):
         if not chosen or "Выберите" in chosen:
             return False, "⚠️ Задолженность не выбралась, «Записаться» не нажимал."
         step = "кнопка «Записаться»"
-        btn = find_register_button(card)
-        try:
-            btn.click(timeout=8000)
-        except Exception:
-            dismiss(page)
-            btn.click(timeout=3000, force=True)
+        btn = card.locator(":is(button, [role=button], a):visible").filter(
+            has_text=re.compile(r"^\s*Записаться\s*$", re.I)
+        ).first
+        btn.click(timeout=8000)
         step = "подтверждение записи"
         end = time.time() + 6
         while time.time() < end:
@@ -375,8 +399,8 @@ def sync_armed(armed):
         armed[:] = [k for k in armed if k in cur]
 
 
-def _rush(page, rules, live, armed):
-    """В 7:59:59 жмёт меню -> «Отработки» по кругу, пока не запишется."""
+def _rush(page, rules, live, armed, notify):
+    """Открывает «Отработки» в RUSH_AT и ищет места до RUSH_END."""
     # заранее: главная страница и открытое меню
     try:
         page.goto(URL, wait_until="domcontentloaded", timeout=15000)
@@ -406,24 +430,12 @@ def _rush(page, rules, live, armed):
             cards = wait_cards(page)
             if timing_start is not None:
                 finished_at = time.perf_counter()
-                selects = sum(
-                    page.locator(f'[data-cardidx="{c["idx"]}"]').locator("select").count()
-                    for c in cards.values()
-                )
-                buttons = sum(
-                    page.locator(f'[data-cardidx="{c["idx"]}"]').locator(
-                        "button:has-text('Записаться'), [role=button]:has-text('Записаться'), a:has-text('Записаться')"
-                    ).count()
-                    for c in cards.values()
-                )
                 print(
                     f"⏱ ПЕРВЫЙ ВХОД: нажатие={clicked_at-timing_start:.3f}с; "
                     f"загрузка карточек={finished_at-clicked_at:.3f}с; "
                     f"всего={finished_at-timing_start:.3f}с; "
-                    f"карточек={len(cards)}; списков={selects}; кнопок={buttons}"
+                    f"карточек={len(cards)}"
                 )
-            if loops <= 40:
-                diag(page, cards, armed, loops)
         except Exception as e:
             print(f"  заход {loops}: {type(e).__name__}")
             page.wait_for_timeout(RETRY_PAUSE_MS)
@@ -437,14 +449,16 @@ def _rush(page, rules, live, armed):
                 continue
             attempts[key] = attempts.get(key, 0) + 1
             real = live or is_armed
+            started_at = time.perf_counter()
             try:
                 done, note = try_register(page, c, rule, real)
             except Exception as e:
                 done, note = False, (
                     f"⚠️ Автозапись не удалась ({type(e).__name__}). Запишись сам."
                 )
+            print(f"⏱ Попытка {attempts[key]}: {time.perf_counter()-started_at:.3f}с")
             if done or attempts[key] >= MAX_ATTEMPTS or not real:
-                tg(
+                notify(
                     f"{c['name']}\n{c['date']}, {c['time']}\nауд. {c['room']}\n\n{note}"
                 )
             else:
@@ -459,22 +473,6 @@ def _rush(page, rules, live, armed):
                 return
         page.wait_for_timeout(RETRY_PAUSE_MS)
     print(f"Рывок закончился по времени, заходов: {loops}")
-
-
-def diag(page, cards, armed, loops):
-    """Пишет в лог, что бот видит на карточках из очереди, с точным временем."""
-    try:
-        t = now().strftime("%H:%M:%S.%f")[:-3]
-        for key in armed:
-            c = cards.get(key)
-            if not c:
-                print(f"  [{t}] заход {loops}: карточки нет")
-                continue
-            has_sel = page.locator(f'[data-cardidx="{c["idx"]}"]').locator("select").count()
-            snip = " ".join(c["text"].split())[:90]
-            print(f"  [{t}] заход {loops}: список={has_sel} мест={c['free']} | {snip}")
-    except Exception as e:
-        print("  diag:", type(e).__name__)
 
 
 def report(page, keys):
@@ -496,7 +494,8 @@ def report(page, keys):
 def rush(page, rules, live, armed):
     keys = list(armed)
     try:
-        _rush(page, rules, live, armed)
+        with ThreadPoolExecutor(max_workers=1) as telegram:
+            _rush(page, rules, live, armed, lambda message: telegram.submit(tg, message))
     finally:
         try:
             report(page, keys)
