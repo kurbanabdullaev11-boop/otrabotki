@@ -26,10 +26,10 @@ LISTENER = os.environ.get("LISTENER") == "1"
 QUEUE_FILE = "queue.json"
 # Окно рывка по московскому времени
 LOGIN_AT = (7, 55, 0)      # во столько бот входит в портфолио и открывает меню
-RUSH_AT = (7, 59, 59)      # во столько первый раз жмёт «Отработки»
+RUSH_AT = (8, 0, 0)      # во столько первый раз жмёт «Отработки»
 RUSH_END = (8, 4, 0)       # до сюда крутит цикл
 WINDOW_START = (7, 30, 0)  # с этого времени работает только рывок, обычные проверки молчат
-RETRY_PAUSE_MS = 400       # пауза между заходами меню -> «Отработки»
+RETRY_PAUSE_MS = 50       # пауза между заходами меню -> «Отработки»
 MAX_ATTEMPTS = 6           # попыток записи на одну карточку
 
 JS = """
@@ -76,7 +76,7 @@ def wait_until(t):
         d = (t - now()).total_seconds()
         if d <= 0:
             return
-        time.sleep(min(d - 1, 30) if d > 2 else 0.005)
+        time.sleep(min(d - 1, 30) if d > 2 else (0.0005 if d < 0.05 else 0.005))
 
 
 # ---------- telegram / файлы ----------
@@ -93,7 +93,10 @@ def tg(text, buttons=None):
     params = {"chat_id": TG_CHAT, "text": text}
     if buttons:
         params["reply_markup"] = json.dumps({"inline_keyboard": [buttons]})
-    tg_api("sendMessage", **params)
+    try:
+        tg_api("sendMessage", **params)
+    except Exception as e:
+        print("tg:", type(e).__name__)
 
 
 def load_json(path, default):
@@ -272,7 +275,7 @@ def click_otrabotki(page, timeout=10000):
                 opened = open_menu(page)
         except Exception:
             pass
-        page.wait_for_timeout(200)
+        page.wait_for_timeout(40)
     item.click(timeout=1000)  # не нашли: бросит TimeoutError
 
 
@@ -295,7 +298,7 @@ def wait_cards(page, limit=12):
                 return cards
         except Exception:
             pass
-        page.wait_for_timeout(150)
+        page.wait_for_timeout(30)
     return {}
 
 
@@ -339,14 +342,12 @@ def try_register(page, c, rule, live):
         before = page.get_by_text("Отменить запись").count()
         step = "выбор задолженности"
         sel.select_option(index=idx, timeout=8000)
-        page.wait_for_timeout(100)
         chosen = sel.evaluate(
             "s => s.options[s.selectedIndex] ? s.options[s.selectedIndex].text.trim() : ''",
             timeout=5000,
         )
         if not chosen or "Выберите" in chosen:
             return False, "⚠️ Задолженность не выбралась, «Записаться» не нажимал."
-        dismiss(page)
         step = "кнопка «Записаться»"
         btn = find_register_button(card)
         try:
@@ -359,7 +360,7 @@ def try_register(page, c, rule, live):
         while time.time() < end:
             if page.get_by_text("Отменить запись").count() > before:
                 return True, f"✅ Записал тебя на «{label}»."
-            page.wait_for_timeout(150)
+            page.wait_for_timeout(40)
         return False, "⚠️ Нажал «Записаться», но подтверждения не вижу. Проверь на сайте."
     except Exception as e:
         first = (str(e).strip().splitlines() or [""])[0][:120]
@@ -367,7 +368,14 @@ def try_register(page, c, rule, live):
         return False, f"⚠️ Не удалось на шаге «{step}» ({type(e).__name__}). Запишись сам."
 
 
-def rush(page, rules, live, armed):
+def sync_armed(armed):
+    """Если отработку убрали кнопкой, бот перестаёт её ждать."""
+    if LISTENER:
+        cur = load_json(QUEUE_FILE, {}).get("armed", [])
+        armed[:] = [k for k in armed if k in cur]
+
+
+def _rush(page, rules, live, armed):
     """В 7:59:59 жмёт меню -> «Отработки» по кругу, пока не запишется."""
     # заранее: главная страница и открытое меню
     try:
@@ -384,13 +392,38 @@ def rush(page, rules, live, armed):
     first = True
     while now() < deadline:
         loops += 1
+        sync_armed(armed)
+        if not armed and not rules:
+            return
         try:
+            timing_start = time.perf_counter() if first else None
             if first:
                 first = False
-                click_otrabotki(page, 10000)  # без перезагрузки, ровно в 7:59:59
+                click_otrabotki(page, 10000)
             else:
                 open_otrabotki(page)
+            clicked_at = time.perf_counter() if timing_start is not None else None
             cards = wait_cards(page)
+            if timing_start is not None:
+                finished_at = time.perf_counter()
+                selects = sum(
+                    page.locator(f'[data-cardidx="{c["idx"]}"]').locator("select").count()
+                    for c in cards.values()
+                )
+                buttons = sum(
+                    page.locator(f'[data-cardidx="{c["idx"]}"]').locator(
+                        "button:has-text('Записаться'), [role=button]:has-text('Записаться'), a:has-text('Записаться')"
+                    ).count()
+                    for c in cards.values()
+                )
+                print(
+                    f"⏱ ПЕРВЫЙ ВХОД: нажатие={clicked_at-timing_start:.3f}с; "
+                    f"загрузка карточек={finished_at-clicked_at:.3f}с; "
+                    f"всего={finished_at-timing_start:.3f}с; "
+                    f"карточек={len(cards)}; списков={selects}; кнопок={buttons}"
+                )
+            if loops <= 40:
+                diag(page, cards, armed, loops)
         except Exception as e:
             print(f"  заход {loops}: {type(e).__name__}")
             page.wait_for_timeout(RETRY_PAUSE_MS)
@@ -426,6 +459,49 @@ def rush(page, rules, live, armed):
                 return
         page.wait_for_timeout(RETRY_PAUSE_MS)
     print(f"Рывок закончился по времени, заходов: {loops}")
+
+
+def diag(page, cards, armed, loops):
+    """Пишет в лог, что бот видит на карточках из очереди, с точным временем."""
+    try:
+        t = now().strftime("%H:%M:%S.%f")[:-3]
+        for key in armed:
+            c = cards.get(key)
+            if not c:
+                print(f"  [{t}] заход {loops}: карточки нет")
+                continue
+            has_sel = page.locator(f'[data-cardidx="{c["idx"]}"]').locator("select").count()
+            snip = " ".join(c["text"].split())[:90]
+            print(f"  [{t}] заход {loops}: список={has_sel} мест={c['free']} | {snip}")
+    except Exception as e:
+        print("  diag:", type(e).__name__)
+
+
+def report(page, keys):
+    """В конце рывка присылает текст карточек, чтобы был виден точный статус."""
+    if not keys:
+        return
+    open_otrabotki(page)
+    cards = wait_cards(page, 8)
+    for k in keys:
+        c = cards.get(k)
+        name, date, tm = (k.split("|") + ["", ""])[:3]
+        if c:
+            txt = " ".join(c["text"].split())[:350]
+            tg(f"📋 Итог рывка: {name}\n{date}, {tm}\n{txt}")
+        else:
+            tg(f"📋 Итог рывка: {name}\n{date}, {tm}\nКарточку не вижу на странице.")
+
+
+def rush(page, rules, live, armed):
+    keys = list(armed)
+    try:
+        _rush(page, rules, live, armed)
+    finally:
+        try:
+            report(page, keys)
+        except Exception as e:
+            print("report:", type(e).__name__)
 
 
 # ---------- кнопка «Записаться» в Telegram (очередь) ----------
@@ -503,7 +579,7 @@ def not_past(key):
 
 
 def listen():
-    """Работает постоянно: мгновенно принимает нажатия «Записаться» и ставит в очередь."""
+    """Работает постоянно: принимает кнопки «Записаться» и «Убрать из очереди»."""
     print("Слушатель кнопок запущен")
     offset = None
     while True:
@@ -520,34 +596,52 @@ def listen():
             offset = u["update_id"] + 1
             cq = u.get("callback_query") or {}
             data = cq.get("data", "")
-            if not data.startswith("reg:"):
+            remove = data.startswith("unreg:")
+            if not (remove or data.startswith("reg:")):
                 continue
             if str(cq.get("from", {}).get("id")) != str(TG_CHAT):
                 continue
+            tid0 = data.split(":", 1)[1]
             res = {}
 
-            def upd(d, tid=data[4:]):
+            def upd(d, tid=tid0, remove=remove):
                 key = d["buttons"].get(tid)
                 res["key"] = key
-                if key and key not in d["armed"]:
+                if not key:
+                    return
+                if remove:
+                    if key in d["armed"]:
+                        d["armed"].remove(key)
+                        res["removed"] = True
+                elif key not in d["armed"]:
                     d["armed"].append(key)
                     res["new"] = True
 
             queue_update(upd)
             key = res.get("key")
+            if not key:
+                ans = "Кнопка устарела"
+            elif remove:
+                ans = "Убрано из очереди" if res.get("removed") else "Не было в очереди"
+            else:
+                ans = "В очереди"
             try:
-                tg_api(
-                    "answerCallbackQuery",
-                    callback_query_id=cq["id"],
-                    text="В очереди" if key else "Кнопка устарела",
-                )
+                tg_api("answerCallbackQuery", callback_query_id=cq["id"], text=ans)
             except Exception:
                 pass
+            if not key:
+                continue
+            name, date, tm = (key.split("|") + ["", ""])[:3]
             if res.get("new"):
-                name, date, tm = (key.split("|") + ["", ""])[:3]
                 tg(
                     f"📌 В очереди: {name}\n{date}, {tm}\n"
-                    "Запишу, как только откроется запись (в 7:59:59)."
+                    "Запишу, как только откроется запись (в 7:59:59).",
+                    [{"text": "❌ Убрать из очереди", "callback_data": f"unreg:{tid0}"}],
+                )
+            elif res.get("removed"):
+                tg(
+                    f"❌ Убрано из очереди: {name}\n{date}, {tm}",
+                    [{"text": "✅ Записаться", "callback_data": f"reg:{tid0}"}],
                 )
 
 
@@ -669,10 +763,11 @@ def main():
                 meta["buttons"][tid] = key
                 if LISTENER:
                     queue_update(lambda d, t=tid, k=key: d["buttons"].update({t: k}))
-                buttons = [{"text": "✅ Записаться", "callback_data": f"reg:{tid}"}]
-            for i in range(1 if done else 5):
-                tg(msg, buttons)
-                time.sleep(5)
+                buttons = [
+                    {"text": "✅ Записаться", "callback_data": f"reg:{tid}"},
+                    {"text": "❌ Убрать из очереди", "callback_data": f"unreg:{tid}"},
+                ]
+            tg(msg, buttons)
         browser.close()
 
     tried = [t for t in tried if t.rsplit("|", 1)[0] in cards]
