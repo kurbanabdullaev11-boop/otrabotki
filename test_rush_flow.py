@@ -59,5 +59,34 @@ class RushFlowTests(unittest.TestCase):
         self.assertEqual(first_notification_saw_second_booking, [True])
 
 
+class RefreshOtrabotkiTests(unittest.TestCase):
+    section_url = "https://portfolio.example/?tab=otrabotki"
+
+    def test_reloads_known_section_without_going_through_menu(self):
+        page = Mock(url=self.section_url)
+        page.reload.return_value = Mock(ok=True)
+
+        with patch.object(monitor, "open_otrabotki") as open_section:
+            monitor.refresh_otrabotki(page, self.section_url)
+
+        page.reload.assert_called_once_with(wait_until="domcontentloaded", timeout=10000)
+        open_section.assert_not_called()
+
+    def test_uses_menu_after_reload_redirects_to_dashboard(self):
+        page = Mock(url=self.section_url)
+
+        def reload_page(**_):
+            page.url = monitor.URL
+            return Mock(ok=True)
+
+        page.reload.side_effect = reload_page
+
+        with patch.object(monitor, "open_otrabotki") as open_section:
+            monitor.refresh_otrabotki(page, self.section_url)
+
+        page.reload.assert_called_once_with(wait_until="domcontentloaded", timeout=10000)
+        open_section.assert_called_once_with(page)
+
+
 if __name__ == "__main__":
     unittest.main()

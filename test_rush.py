@@ -59,7 +59,9 @@ class RushBrowserTests(unittest.TestCase):
 
     def test_registration_waits_for_the_register_button_before_clicking(self):
         self.page.set_content("""
-            <article data-cardidx="0">
+            <article data-session-id="fixture-1">
+                Учебная дисциплина<br>10.12.2030<br>09:00 – 10:00<br>
+                <p>Записано 2 из 10</p>
                 <select>
                     <option>Выберите задолженность</option>
                     <option>Учебная дисциплина</option>
@@ -73,6 +75,7 @@ class RushBrowserTests(unittest.TestCase):
                     button.addEventListener('click', () => {
                         clicks.push(button.textContent);
                         button.textContent = 'Отменить запись';
+                        card.querySelector('p').textContent = 'Записано 3 из 10';
                     });
                 }
                 handleClick(card.querySelector('button'));
@@ -87,10 +90,83 @@ class RushBrowserTests(unittest.TestCase):
             </script>
         """)
 
-        registered, _ = monitor.try_register(self.page, {"idx": 0}, {}, live=True)
+        card = monitor.collect(self.page)["Учебная дисциплина|10.12.2030|09:00 – 10:00"]
+        registered, _ = monitor.try_register(self.page, card, {}, live=True)
 
         self.assertTrue(registered)
         self.assertEqual(self.page.evaluate("clicks"), ["Записаться"])
+
+    def book_fixture_card(
+        self, booked_after, other_card_confirms_first=False, booked_after_selection=None
+    ):
+        self.page.set_content("""
+            <article data-session-id="fixture-1">
+                Учебная дисциплина<br>10.12.2030<br>09:00 – 10:00<br>
+                <p>Записано 2 из 10</p>
+                <select>
+                    <option>Выберите задолженность</option>
+                    <option>Учебная дисциплина</option>
+                </select>
+                <button>Записаться</button>
+            </article>
+            <article data-session-id="fixture-2">
+                Другая дисциплина<br>10.12.2030<br>11:00 – 12:00<br>
+                <p>Записано 1 из 10</p>
+                <button>Записаться</button>
+            </article>
+        """)
+        self.page.evaluate("""([bookedAfter, otherCardConfirmsFirst, bookedAfterSelection]) => {
+            const card = document.querySelector('[data-session-id="fixture-1"]');
+            card.querySelector('select').addEventListener('change', () => {
+                if (bookedAfterSelection !== null) {
+                    card.querySelector('p').textContent = `Записано ${bookedAfterSelection} из 10`;
+                }
+            });
+            card.querySelector('button').addEventListener('click', () => {
+                if (otherCardConfirmsFirst) {
+                    document.querySelector('[data-session-id="fixture-2"] button')
+                        .textContent = 'Отменить запись';
+                }
+                setTimeout(() => {
+                    const replacement = card.cloneNode(true);
+                    replacement.removeAttribute('data-cardidx');
+                    replacement.querySelector('p').textContent = `Записано ${bookedAfter} из 10`;
+                    replacement.querySelector('button').textContent = 'Отменить запись';
+                    replacement.querySelector('select').remove();
+                    card.replaceWith(replacement);
+                }, otherCardConfirmsFirst ? 180 : 0);
+            });
+        }""", [booked_after, other_card_confirms_first, booked_after_selection])
+        card = monitor.collect(self.page)["Учебная дисциплина|10.12.2030|09:00 – 10:00"]
+        return monitor.try_register(self.page, card, {}, live=True)
+
+    def test_registration_reports_one_new_position_after_card_rerender(self):
+        registered, note = self.book_fixture_card(3)
+
+        self.assertTrue(registered)
+        self.assertIn("№3", note)
+        self.assertIn("3 из 10", note)
+
+    def test_registration_reports_capacity_without_position_after_count_jump(self):
+        registered, note = self.book_fixture_card(4)
+
+        self.assertTrue(registered)
+        self.assertIn("4 из 10", note)
+        self.assertNotIn("№", note)
+
+    def test_registration_uses_count_after_selecting_the_debt(self):
+        registered, note = self.book_fixture_card(4, booked_after_selection=3)
+
+        self.assertTrue(registered)
+        self.assertIn("№4", note)
+        self.assertIn("4 из 10", note)
+
+    def test_registration_waits_for_confirmation_on_the_target_card(self):
+        registered, _ = self.book_fixture_card(3, other_card_confirms_first=True)
+
+        self.assertTrue(registered)
+        target = self.page.locator('[data-session-id="fixture-1"]')
+        self.assertEqual(target.get_by_text("Отменить запись").count(), 1)
 
 
 if __name__ == "__main__":

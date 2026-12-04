@@ -10,6 +10,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 URL = "https://portfolio.ncsa.ru/?tab=dashboard"
@@ -33,13 +34,25 @@ RUSH_END = (8, 4, 0)       # до сюда крутит цикл
 WINDOW_START = (7, 30, 0)  # с этого времени работает только рывок, обычные проверки молчат
 RETRY_PAUSE_MS = 50       # пауза между заходами меню -> «Отработки»
 MAX_ATTEMPTS = 6           # попыток записи на одну карточку
+BOOKING_COUNT = re.compile(r"Записано\s*(\d+)\s*из\s*(\d+)")
 
 JS = """
 () => {
   const has = t => /Записано\\s*\\d+\\s*из\\s*\\d+/.test(t) && /\\d{2}\\.\\d{2}\\.\\d{4}/.test(t);
   const count = t => (t.match(/Записано\\s*\\d+\\s*из\\s*\\d+/g) || []).length;
   const out = [];
-  let i = 0;
+  const add = (el, text) => {
+    const idx = out.length;
+    el.setAttribute('data-cardidx', String(idx));
+    out.push([idx, text, el.matches('article') ? el.dataset.sessionId ?? null : null]);
+  };
+
+  for (const card of document.querySelectorAll('article[data-session-id]')) {
+    const text = card.innerText;
+    if (has(text)) add(card, text);
+  }
+  if (out.length) return out;
+
   for (const el of document.querySelectorAll('div, section, article, li')) {
     if (!has(el.innerText || '')) continue;
     let inner = false;
@@ -52,9 +65,7 @@ JS = """
              count(root.parentElement.innerText || '') === 1) {
         root = root.parentElement;
       }
-      root.setAttribute('data-cardidx', String(i));
-      out.push([i, root.innerText]);
-      i++;
+      add(root, root.innerText);
     }
   }
   return out;
@@ -144,7 +155,7 @@ def parse(text):
     tm = re.search(r"\d{1,2}:\d{2}\s*[–-]\s*\d{1,2}:\d{2}", text)
     tm = tm.group() if tm else ""
     room = lines[lines.index("Аудитория") + 1] if "Аудитория" in lines else ""
-    m = re.search(r"Записано\s*(\d+)\s*из\s*(\d+)", text)
+    m = BOOKING_COUNT.search(text)
     booked, total = int(m.group(1)), int(m.group(2))
     free = total - booked
     m2 = re.search(r"ещ[её]\s*(\d+)\s*мест", text, re.I)
@@ -166,10 +177,11 @@ def parse(text):
 
 def parse_cards(rows):
     cards = {}
-    for idx, t in rows:
+    for idx, t, session_id in rows:
         try:
             c = parse(t)
             c["idx"] = idx
+            c["session_id"] = session_id
             cards[c["key"]] = c
         except Exception as e:
             print("  ошибка разбора:", e)
@@ -321,6 +333,17 @@ def open_otrabotki(page):
     click_otrabotki(page, 10000)
 
 
+def refresh_otrabotki(page, section_url):
+    if section_url and page.url == section_url:
+        try:
+            response = page.reload(wait_until="domcontentloaded", timeout=10000)
+            if page.url == section_url and (response is None or response.ok):
+                return
+        except PlaywrightError:
+            pass
+    open_otrabotki(page)
+
+
 def wait_cards(page, limit=12):
     end = time.monotonic() + limit
     while (remaining := end - time.monotonic()) > 0:
@@ -346,46 +369,83 @@ def is_closed(c):
     return "закрыта" in c["text"].lower()
 
 
+def booking_position(before, after):
+    if after is None:
+        return "Порядковый номер неизвестен."
+    booked, total = map(int, after.groups())
+    count_text = f"После подтверждения записано {booked} из {total}."
+    if before is not None and booked == int(before.group(1)) + 1 and booked <= total:
+        return (
+            f"Ориентировочно №{booked} по счётчику. {count_text} "
+            "При одновременных записях и отменах номер может отличаться."
+        )
+    return f"{count_text} Порядковый номер неизвестен."
+
+
 def try_register(page, c, rule, live):
-    card = page.locator(f'[data-cardidx="{c["idx"]}"]')
+    session_id = c.get("session_id")
+    selector = (
+        f"article[data-session-id={json.dumps(session_id, ensure_ascii=False)}]"
+        if session_id else f'[data-cardidx="{c["idx"]}"]'
+    )
+    card = page.locator(selector)
     step = "поиск карточки"
     try:
-        label = "без выбора задолженности"
-        idx = None
-        sel = card.locator("select").first
-        step = "список задолженностей"
-        if not card.locator("select").count():
+        current = card.evaluate_all("""cards => {
+          if (cards.length !== 1) return null;
+          const [card] = cards;
+          const select = card.querySelector('select');
+          return {
+            text: card.innerText,
+            options: select ? [...select.options].map((o, i) => [i, o.text.trim()]) : null,
+          };
+        }""")
+        if current is None:
+            return False, "⚠️ Не нашёл карточку отработки."
+        if "Отменить запись" in current["text"]:
+            return True, "✅ На эту отработку уже есть запись."
+        if current["options"] is None:
             return False, "⚠️ Не нашёл список задолженностей, «Записаться» не нажимал."
-        opts = sel.evaluate(
-            "s => [...s.options].map((o, i) => [i, o.text.trim()])", timeout=8000
-        )
-        choice = pick_option(opts, "first")
+        choice = pick_option(current["options"], "first")
         if not choice:
             return False, "⚠️ В списке нет задолженностей, «Записаться» не нажимал."
         idx, label = choice
         if not live:
             return False, f"🧪 Пробный режим: записал бы на задолженность «{label}»."
-        before = page.get_by_text("Отменить запись").count()
         step = "выбор задолженности"
+        sel = card.locator("select").first
         sel.select_option(index=idx, timeout=8000)
-        chosen = sel.evaluate(
-            "s => s.options[s.selectedIndex] ? s.options[s.selectedIndex].text.trim() : ''",
-            timeout=5000,
-        )
+        selected = sel.evaluate("""s => ({
+          label: s.options[s.selectedIndex]?.text.trim() ?? '',
+          text: s.closest('article[data-session-id], [data-cardidx]')?.innerText ?? '',
+        })""", timeout=5000)
+        chosen = selected["label"]
         if not chosen or "Выберите" in chosen:
             return False, "⚠️ Задолженность не выбралась, «Записаться» не нажимал."
+        before = BOOKING_COUNT.search(selected["text"] or current["text"])
         step = "кнопка «Записаться»"
         btn = card.locator(":is(button, [role=button], a):visible").filter(
             has_text=re.compile(r"^\s*Записаться\s*$", re.I)
         ).first
+        click_started = time.perf_counter()
         btn.click(timeout=8000)
+        clicked_at = time.perf_counter()
         step = "подтверждение записи"
-        end = time.time() + 6
-        while time.time() < end:
-            if page.get_by_text("Отменить запись").count() > before:
-                return True, f"✅ Записал тебя на «{label}»."
-            page.wait_for_timeout(40)
-        return False, "⚠️ Нажал «Записаться», но подтверждения не вижу. Проверь на сайте."
+        cancel_label = re.compile(r"^\s*Отменить запись(?:\s|$)", re.I)
+        try:
+            card.get_by_text(cancel_label).first.wait_for(timeout=6000)
+        except PlaywrightTimeoutError:
+            return False, "⚠️ Нажал «Записаться», но подтверждения не вижу. Проверь на сайте."
+        confirmed_at = time.perf_counter()
+        print(
+            f"⏱ ЗАПИСЬ: ожидание кнопки и нажатие={clicked_at-click_started:.3f}с; "
+            f"подтверждение={confirmed_at-clicked_at:.3f}с"
+        )
+        try:
+            after = BOOKING_COUNT.search(card.inner_text(timeout=1000))
+        except PlaywrightError:
+            after = None
+        return True, f"✅ Записал тебя на «{label}».\n{booking_position(before, after)}"
     except Exception as e:
         first = (str(e).strip().splitlines() or [""])[0][:120]
         print(f"  ошибка на шаге «{step}»: {type(e).__name__}: {first}")
@@ -402,8 +462,10 @@ def sync_armed(armed):
 def _rush(page, rules, live, armed, notify):
     """Открывает «Отработки» в RUSH_AT и ищет места до RUSH_END."""
     # заранее: главная страница и открытое меню
+    dashboard_url = URL
     try:
         page.goto(URL, wait_until="domcontentloaded", timeout=15000)
+        dashboard_url = page.url
         dismiss(page)
         ok = prepare_menu(page)
         print("Меню подготовлено" if ok else "Меню подготовить не удалось")
@@ -414,6 +476,7 @@ def _rush(page, rules, live, armed, notify):
     attempts = {}
     loops = 0
     first = True
+    section_url = None
     while now() < deadline:
         loops += 1
         sync_armed(armed)
@@ -425,9 +488,10 @@ def _rush(page, rules, live, armed, notify):
                 first = False
                 click_otrabotki(page, 10000)
             else:
-                open_otrabotki(page)
+                refresh_otrabotki(page, section_url)
             clicked_at = time.perf_counter() if timing_start is not None else None
             cards = wait_cards(page)
+            section_url = page.url if cards and page.url != dashboard_url else None
             if timing_start is not None:
                 finished_at = time.perf_counter()
                 print(
