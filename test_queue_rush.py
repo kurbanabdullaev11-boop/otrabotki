@@ -58,6 +58,38 @@ class RushQueueTests(unittest.TestCase):
         monitor.sync_armed(armed)
         self.assertEqual(armed, ["kept", "new"])
 
+    def test_opens_at_release_before_reading_queue_and_honors_cancellation(self):
+        events = []
+        choices = ["cancelled"]
+        self.cards.update({"cancelled": card("cancelled"), "new": card("new")})
+        monitor.queue_update(lambda data: data.update(armed=choices.copy()))
+        real_sync = monitor.sync_armed
+
+        def wait_until_opening(target):
+            self.assertEqual(target, self.opening)
+            events.append("wait")
+
+        def open_section(page, timeout):
+            events.append("open")
+            monitor.queue_update(lambda data: data.update(armed=["new"]))
+
+        def sync_queue(armed, watched=None):
+            events.append("queue")
+            real_sync(armed, watched)
+
+        def book(*args):
+            events.append("book")
+            return self.record_booking(*args)
+
+        with patch.multiple(
+            monitor, wait_until=wait_until_opening, click_otrabotki=open_section, sync_armed=sync_queue,
+            try_register=book, log_first_load_timing=lambda *args: events.append("timing"),
+        ):
+            monitor._rush(self.page, [], True, choices, Mock())
+
+        self.assertEqual(events[:5], ["wait", "open", "queue", "book", "timing"])
+        self.assertEqual(self.bookings, ["new"])
+
     def test_manual_choices_lead_in_telegram_order_when_rule_card_is_first_on_site(self):
         for name in ("rule-only", "second-choice", "first-choice"):
             self.cards[name] = card(name)

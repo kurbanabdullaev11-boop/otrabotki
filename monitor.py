@@ -381,6 +381,48 @@ def wait_cards(page, limit=12):
     return {}
 
 
+def log_first_load_timing(page, started_at, cards_at):
+    """Сводка Chromium после первой попытки, без адресов и содержимого запросов."""
+    try:
+        timings = page.evaluate("""([startedAt, cardsAt]) => {
+            const start = startedAt * 1000 - performance.timeOrigin;
+            const end = cardsAt * 1000 - performance.timeOrigin;
+            const completedInWindow = entry =>
+                entry.startTime >= start && entry.responseEnd > 0 && entry.responseEnd <= end;
+            const requests = performance.getEntriesByType('resource').filter(entry =>
+                (entry.initiatorType === 'fetch' || entry.initiatorType === 'xmlhttprequest') &&
+                completedInWindow(entry) && new URL(entry.name).origin === location.origin
+            );
+            const navigation = performance.getEntriesByType('navigation').filter(completedInWindow);
+            const slowest = requests.sort((a, b) => b.duration - a.duration)[0] || navigation[0];
+            const offset = time => (time - start) / 1000;
+            return {
+                requests: requests.length,
+                navigation: navigation.length,
+                slowest: slowest && [
+                    offset(slowest.startTime),
+                    slowest.responseStart > 0 ? offset(slowest.responseStart) : null,
+                    offset(slowest.responseEnd),
+                ],
+            };
+        }""", [started_at, cards_at])
+    except PlaywrightError:
+        timings = None
+    if not isinstance(timings, dict):
+        print("⏱ ПЕРВАЯ ЗАГРУЗКА: тайминги браузера недоступны")
+        return
+
+    details = f"fetch/xhr={timings['requests']}; навигация={timings['navigation']}"
+    if timings["slowest"] is not None:
+        start, first_byte, end = timings["slowest"]
+        first_byte_text = f"{first_byte:.3f}с" if first_byte is not None else "недоступен"
+        request = "самый долгий fetch/xhr" if timings["requests"] else "навигация"
+        details += (
+            f"; {request}: старт={start:.3f}с; первый байт={first_byte_text}; полный ответ={end:.3f}с"
+        )
+    print(f"⏱ ПЕРВАЯ ЗАГРУЗКА: {details}; карточки={cards_at-started_at:.3f}с")
+
+
 # ---------- запись ----------
 
 def is_closed(c):
@@ -524,15 +566,17 @@ def _rush(page, rules, live, armed, notify, watched=None):
         print("Меню подготовлено" if ok else "Меню подготовить не удалось")
     except Exception as e:
         print("Подготовка меню:", type(e).__name__)
-    wait_until(at(RUSH_AT))
+    opening = at(RUSH_AT)
     deadline = at(RUSH_END)
     attempts = {}
     completed = set()
     loops = 0
     first = True
     section_url = None
+    wait_until(opening)
     while now() < deadline:
-        sync_armed(armed, watched)
+        if not first or not LISTENER:
+            sync_armed(armed, watched)
         if not armed and not rules:
             if not LISTENER:
                 return
@@ -540,10 +584,12 @@ def _rush(page, rules, live, armed, notify, watched=None):
                 time.sleep(0.1)
                 continue
         loops += 1
+        timing_start = time.perf_counter() if first else None
+        first_load = None
         try:
-            timing_start = time.perf_counter() if first else None
             if first:
                 first = False
+                entry_started_at = time.time()
                 click_otrabotki(page, 10000)
             else:
                 refresh_otrabotki(page, section_url)
@@ -552,17 +598,20 @@ def _rush(page, rules, live, armed, notify, watched=None):
             section_url = page.url if cards and page.url != dashboard_url else None
             if timing_start is not None:
                 finished_at = time.perf_counter()
+                first_load = entry_started_at, time.time()
                 print(
                     f"⏱ ПЕРВЫЙ ВХОД: нажатие={clicked_at-timing_start:.3f}с; "
                     f"загрузка карточек={finished_at-clicked_at:.3f}с; "
                     f"всего={finished_at-timing_start:.3f}с; "
-                    f"карточек={len(cards)}"
+                    f"карточек={len(cards)}; "
+                    f"старт от {opening:%H:%M:%S} МСК={entry_started_at-opening.timestamp():.3f}с"
                 )
         except Exception as e:
             print(f"  заход {loops}: {type(e).__name__}")
             page.wait_for_timeout(RETRY_PAUSE_MS)
             continue
         remaining = cards.copy()
+        stop = False
         while remaining and now() < deadline:
             sync_armed(armed, watched)
             candidate = next_booking(remaining, armed, rules, attempts, completed)
@@ -587,7 +636,8 @@ def _rush(page, rules, live, armed, notify, watched=None):
                 print(f"  попытка {attempts[key]}: {note}")
             if not live:
                 print("Рывок (пробный) завершён, заходов:", loops)
-                return
+                stop = True
+                break
             if done:
                 completed.add(key)
                 if is_armed:
@@ -595,10 +645,15 @@ def _rush(page, rules, live, armed, notify, watched=None):
             if done and not armed:
                 if not LISTENER:
                     print(f"Рывок завершён, заходов: {loops}")
-                    return
+                    stop = True
+                    break
                 # После успеха продолжаем принимать новые заявки в этом же окне.
                 rules = []
                 break
+        if first_load is not None:
+            log_first_load_timing(page, *first_load)
+        if stop:
+            return
         page.wait_for_timeout(RETRY_PAUSE_MS)
     print(f"Рывок закончился по времени, заходов: {loops}")
 
