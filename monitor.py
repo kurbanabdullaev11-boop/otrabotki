@@ -460,6 +460,69 @@ REGISTRATION_STATUS_JS = r"""card => {
 }"""
 
 
+WAIT_CONFIRMATION_JS = r"""([selector, timeout]) => new Promise(resolve => {
+    const check = () => {
+        const cards = document.querySelectorAll(selector);
+        if (cards.length !== 1) return null;
+        const actions = cards[0].querySelectorAll(
+            'button:not([role]), [role=button], a[href]:not([role]), [role=link], input[type=button], input[type=submit]'
+        );
+        let nativeLocator = false;
+        for (const action of actions) {
+            if (action.hasAttribute('aria-labelledby') || action.tagName === 'INPUT') {
+                nativeLocator = true;
+                continue;
+            }
+            const label = action.getAttribute('aria-label') || action.innerText;
+            if (!/^\s*Отменить\s+запись\s*$/i.test(label) ||
+                action.closest('[aria-hidden="true"], [inert]')) continue;
+            const box = action.getBoundingClientRect();
+            if (box.width && box.height && getComputedStyle(action).visibility === 'visible') return 'visible';
+            nativeLocator = true;
+        }
+        return nativeLocator ? 'locator' : null;
+    };
+    const initial = check();
+    if (initial) return resolve(initial);
+    const finish = result => {
+        observer.disconnect();
+        clearTimeout(timer);
+        resolve(result);
+    };
+    const observer = new MutationObserver(() => {
+        const status = check();
+        if (status) finish(status);
+    });
+    observer.observe(document, {subtree: true, childList: true, characterData: true, attributes: true});
+    const timer = setTimeout(() => finish(check()), timeout);
+})"""
+
+
+def wait_booking_confirmation(page, selector, stable_id, timeout_ms=6000):
+    deadline = time.monotonic() + timeout_ms / 1000
+    if stable_id:
+        # Leave time for the accessibility locator if a navigation interrupts the observer
+        # or the portal changes how it labels the control.
+        observer_ms = timeout_ms - min(200, timeout_ms // 2)
+        try:
+            if page.evaluate(WAIT_CONFIRMATION_JS, [selector, observer_ms]) == "visible":
+                return True
+        except PlaywrightError:
+            pass
+    remaining = int((deadline - time.monotonic()) * 1000)
+    if remaining <= 0 or page.is_closed():
+        return False
+    card = page.locator(selector)
+    label = re.compile(r"^\s*Отменить\s+запись\s*$", re.I)
+    button = card.get_by_role("button", name=label)
+    link = card.get_by_role("link", name=label)
+    try:
+        button.or_(link).first.wait_for(timeout=remaining)
+        return card.count() == 1
+    except PlaywrightError:
+        return False
+
+
 def try_register(page, c, rule, live):
     session_id = c.get("session_id")
     selector = (
@@ -547,15 +610,16 @@ def try_register(page, c, rule, live):
                 flush=True,
             )
         step = "подтверждение записи"
-        cancel_label = re.compile(r"^\s*Отменить запись(?:\s|$)", re.I)
-        try:
-            card.get_by_text(cancel_label).first.wait_for(timeout=6000)
-        except PlaywrightTimeoutError:
+        if not wait_booking_confirmation(page, selector, bool(session_id)):
             return False, "⚠️ Нажал «Записаться», но подтверждения не вижу. Проверь на сайте."
         confirmed_at = time.perf_counter()
+        confirmed_wall = (
+            f"; подтверждение видно в {now().time().isoformat(timespec='milliseconds')} МСК"
+            if MODE == "rush" else ""
+        )
         print(
             f"⏱ ЗАПИСЬ: ожидание кнопки и нажатие={clicked_at-click_started:.3f}с; "
-            f"подтверждение={confirmed_at-clicked_at:.3f}с"
+            f"подтверждение={confirmed_at-clicked_at:.3f}с{confirmed_wall}"
         )
         try:
             after = BOOKING_COUNT.search(card.inner_text(timeout=1000))
@@ -599,6 +663,14 @@ def next_booking(cards, armed, rules, attempts, completed):
         if rule is not None:
             return key, c, rule, manual
     return None
+
+
+def collect_after_pause(page, delay_ms):
+    rows = page.evaluate(f"""async delay => {{
+        await new Promise(resolve => setTimeout(resolve, delay));
+        return ({JS})();
+    }}""", delay_ms)
+    return parse_cards(rows)
 
 
 def _rush(page, rules, live, armed, notify, watched=None):
@@ -659,11 +731,21 @@ def _rush(page, rules, live, armed, notify, watched=None):
             continue
         remaining = cards.copy()
         stop = False
-        while remaining and now() < deadline:
+        used_pause = False
+        while now() < deadline:
             sync_armed(armed, watched)
             candidate = next_booking(remaining, armed, rules, attempts, completed)
             if candidate is None:
-                break
+                if first_load is None or attempts or used_pause or not (armed or rules):
+                    break
+                # The portal can render more cards during the normal retry pause.
+                used_pause = True
+                try:
+                    time_left_ms = max(0, (deadline - now()).total_seconds() * 1000)
+                    remaining = collect_after_pause(page, min(RETRY_PAUSE_MS, time_left_ms))
+                except PlaywrightError:
+                    break
+                continue
             key, c, rule, is_armed = candidate
             del remaining[key]
             attempts[key] = attempts.get(key, 0) + 1
@@ -701,7 +783,8 @@ def _rush(page, rules, live, armed, notify, watched=None):
             log_first_load_timing(page, *first_load)
         if stop:
             return
-        page.wait_for_timeout(RETRY_PAUSE_MS)
+        if not used_pause:
+            page.wait_for_timeout(RETRY_PAUSE_MS)
     print(f"Рывок закончился по времени, заходов: {loops}")
 
 

@@ -123,6 +123,47 @@ class BookingReadinessTests(unittest.TestCase):
         self.assertFalse(registered)
         self.assertEqual(self.page.evaluate("clicks"), [])
 
+    def test_only_a_visible_cancel_action_on_the_target_confirms_a_booking(self):
+        self.page.set_content("""
+            <article data-session-id="other"><button>Отменить запись</button></article>
+            <article data-session-id="target">
+                <p>Отменить запись</p><button>Отменить запись нельзя</button>
+                <button hidden>Отменить запись</button><button>Отменить ожидание</button>
+            </article>
+        """)
+        selector = 'article[data-session-id="target"]'
+        self.assertFalse(monitor.wait_booking_confirmation(self.page, selector, True, 350))
+        self.page.evaluate("""() => setTimeout(() => {
+            const card = document.querySelector('[data-session-id="target"]');
+            const replacement = card.cloneNode(false);
+            replacement.innerHTML = '<button><span>Отменить</span> запись</button>';
+            card.replaceWith(replacement);
+        }, 40)""")
+        self.assertTrue(monitor.wait_booking_confirmation(self.page, selector, True, 500))
+
+    def test_confirmation_remains_scoped_if_the_portal_changes_the_controls(self):
+        self.page.set_content("""
+            <article data-session-id="target" data-cardidx="0">
+                <span id="action-label" hidden>Отменить запись</span>
+                <button aria-labelledby="action-label"><span>×</span></button>
+            </article>
+        """)
+        self.assertTrue(monitor.wait_booking_confirmation(
+            self.page, 'article[data-session-id="target"]', True, 500
+        ))
+        self.assertTrue(monitor.wait_booking_confirmation(self.page, '[data-cardidx="0"]', False, 500))
+
+    def test_confirmation_survives_a_navigation_after_submission(self):
+        self.page.route("https://fixture.invalid/**", lambda route: route.fulfill(
+            content_type="text/html; charset=utf-8",
+            body='<article data-session-id="target"><button>Отменить запись</button></article>',
+        ))
+        self.page.set_content('<article data-session-id="target"><button>Записаться</button></article>')
+        self.page.evaluate("""() => setTimeout(() => location.href = 'https://fixture.invalid/done', 50)""")
+        self.assertTrue(monitor.wait_booking_confirmation(
+            self.page, 'article[data-session-id="target"]', True, 1600
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()
