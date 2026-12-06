@@ -443,13 +443,20 @@ def booking_position(before, after):
 
 
 BOOKING_CLICK_TIMEOUT_MS = 8000
-REGISTRATION_BUTTON_READY_JS = r"""card => {
-    if (!card) return false;
-    const button = [...card.querySelectorAll('button, [role=button], a')].find(el =>
-        /^\s*Записаться\s*$/i.test(el.textContent) &&
-        el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible'
-    );
-    return !!button && !button.matches(':disabled') && !button.closest('[aria-disabled="true"]');
+REGISTRATION_STATUS_JS = r"""card => {
+    if (!card) return null;
+    let status = null;
+    for (const control of card.querySelectorAll('button, [role=button], a')) {
+        const label = control.textContent.trim();
+        if (!/^(Записаться|Запись\s+закрыта)$/i.test(label) ||
+            !control.getClientRects().length || getComputedStyle(control).visibility !== 'visible') continue;
+        if (/^Запись\s+закрыта$/i.test(label)) {
+            status = 'closed';
+        } else if (!control.matches(':disabled') && !control.closest('[aria-disabled="true"]')) {
+            return 'ready';
+        }
+    }
+    return status;
 }"""
 
 
@@ -488,11 +495,11 @@ def try_register(page, c, rule, live):
         sel.select_option(index=idx, timeout=8000)
         selected = sel.evaluate(f"""s => {{
           const card = s.closest('article[data-session-id], [data-cardidx]');
-          const ready = {REGISTRATION_BUTTON_READY_JS};
+          const status = {REGISTRATION_STATUS_JS};
           return {{
             label: s.options[s.selectedIndex]?.text.trim() ?? '',
             text: card?.innerText ?? '',
-            ready: ready(card),
+            status: status(card),
           }};
         }}""", timeout=5000)
         if selected["label"] != label:
@@ -508,21 +515,25 @@ def try_register(page, c, rule, live):
         ).first
         click_started = time.perf_counter()
         timeout = BOOKING_CLICK_TIMEOUT_MS
-        if session_id and not selected["ready"]:
+        status = selected["status"]
+        if status is None and session_id:
             # Playwright's click retries can wait hundreds of milliseconds after
             # a delayed button appears. Poll readiness before its native click.
             ready = page.wait_for_function(
                 f"""selector => {{
                     const cards = document.querySelectorAll(selector);
-                    return cards.length === 1 && ({REGISTRATION_BUTTON_READY_JS})(cards[0]);
+                    return cards.length === 1 && ({REGISTRATION_STATUS_JS})(cards[0]);
                 }}""",
                 arg=selector,
                 timeout=timeout,
             )
+            status = ready.json_value()
             ready.dispose()
             timeout -= (time.perf_counter() - click_started) * 1000
             if timeout <= 0:
                 raise PlaywrightTimeoutError("Кнопка записи не готова")
+        if status == "closed":
+            return False, "⚠️ Портал закрыл запись на эту отработку."
         btn.click(timeout=timeout)
         clicked_at = time.perf_counter()
         if MODE == "rush":

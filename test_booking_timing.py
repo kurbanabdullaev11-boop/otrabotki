@@ -20,7 +20,7 @@ class BookingTimingTests(unittest.TestCase):
         card = page.locator.return_value
         card.evaluate_all.return_value = {"text": "Записано 2 из 5", "options": [[1, "Тема"]]}
         card.locator.return_value.first.evaluate.return_value = {
-            "label": "Тема", "text": "", "ready": True,
+            "label": "Тема", "text": "", "status": "ready",
         }
         output = io.StringIO()
         captured_at_wait = []

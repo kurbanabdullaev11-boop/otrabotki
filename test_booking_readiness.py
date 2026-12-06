@@ -87,12 +87,28 @@ class BookingReadinessTests(unittest.TestCase):
             card.querySelector('button:disabled').disabled = false;
             window.readyAt = performance.now();
         """, initially_disabled=True)
+        self.page.locator('[data-session-id="other"] button').evaluate(
+            "button => button.textContent = 'Запись закрыта'"
+        )
 
         registered, _ = monitor.try_register(self.page, card, {}, live=True)
 
         self.assertTrue(registered)
         self.assertEqual(self.page.evaluate("clicks"), [["target", "Записаться"]])
         self.assertGreaterEqual(self.page.evaluate("clickedAt - readyAt"), 0)
+
+    def test_leaves_card_promptly_when_the_portal_closes_booking_during_selection(self):
+        card = self.setup_card("""
+            const button = card.querySelector('button:disabled');
+            button.textContent = 'Запись закрыта';
+            card.querySelector('p').textContent = 'Записано 5 из 5';
+        """, initially_disabled=True)
+        with patch.object(monitor, "BOOKING_CLICK_TIMEOUT_MS", 1200):
+            registered, note = monitor.try_register(self.page, card, {}, live=True)
+
+        self.assertFalse(registered)
+        self.assertIn("Портал закрыл запись", note)
+        self.assertEqual(self.page.evaluate("clicks"), [])
 
     def test_does_not_click_if_the_card_rerender_loses_the_selected_debt(self):
         card = self.setup_card("""
