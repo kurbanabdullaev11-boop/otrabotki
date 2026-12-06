@@ -442,6 +442,17 @@ def booking_position(before, after):
     return f"{count_text} Порядковый номер неизвестен."
 
 
+BOOKING_CLICK_TIMEOUT_MS = 8000
+REGISTRATION_BUTTON_READY_JS = r"""card => {
+    if (!card) return false;
+    const button = [...card.querySelectorAll('button, [role=button], a')].find(el =>
+        /^\s*Записаться\s*$/i.test(el.textContent) &&
+        el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible'
+    );
+    return !!button && !button.matches(':disabled') && !button.closest('[aria-disabled="true"]');
+}"""
+
+
 def try_register(page, c, rule, live):
     session_id = c.get("session_id")
     selector = (
@@ -475,19 +486,44 @@ def try_register(page, c, rule, live):
         step = "выбор задолженности"
         sel = card.locator("select").first
         sel.select_option(index=idx, timeout=8000)
-        selected = sel.evaluate("""s => ({
-          label: s.options[s.selectedIndex]?.text.trim() ?? '',
-          text: s.closest('article[data-session-id], [data-cardidx]')?.innerText ?? '',
-        })""", timeout=5000)
+        selected = sel.evaluate(f"""s => {{
+          const card = s.closest('article[data-session-id], [data-cardidx]');
+          const ready = {REGISTRATION_BUTTON_READY_JS};
+          return {{
+            label: s.options[s.selectedIndex]?.text.trim() ?? '',
+            text: card?.innerText ?? '',
+            ready: ready(card),
+          }};
+        }}""", timeout=5000)
         if selected["label"] != label:
             return False, "⚠️ Нужная задолженность не выбралась, «Записаться» не нажимал."
         before = BOOKING_COUNT.search(selected["text"] or current["text"])
         step = "кнопка «Записаться»"
-        btn = card.locator(":is(button, [role=button], a):visible").filter(
+        checked_debt = page.locator(
+            f"option:checked:text-is({json.dumps(label, ensure_ascii=False)})"
+        )
+        card_with_debt = card.filter(has=page.locator("select").first.filter(has=checked_debt))
+        btn = card_with_debt.locator(":is(button, [role=button], a):visible").filter(
             has_text=re.compile(r"^\s*Записаться\s*$", re.I)
         ).first
         click_started = time.perf_counter()
-        btn.click(timeout=8000)
+        timeout = BOOKING_CLICK_TIMEOUT_MS
+        if session_id and not selected["ready"]:
+            # Playwright's click retries can wait hundreds of milliseconds after
+            # a delayed button appears. Poll readiness before its native click.
+            ready = page.wait_for_function(
+                f"""selector => {{
+                    const cards = document.querySelectorAll(selector);
+                    return cards.length === 1 && ({REGISTRATION_BUTTON_READY_JS})(cards[0]);
+                }}""",
+                arg=selector,
+                timeout=timeout,
+            )
+            ready.dispose()
+            timeout -= (time.perf_counter() - click_started) * 1000
+            if timeout <= 0:
+                raise PlaywrightTimeoutError("Кнопка записи не готова")
+        btn.click(timeout=timeout)
         clicked_at = time.perf_counter()
         if MODE == "rush":
             clicked_wall = now()

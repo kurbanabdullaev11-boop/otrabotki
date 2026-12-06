@@ -19,7 +19,9 @@ class BookingTimingTests(unittest.TestCase):
         page = Mock()
         card = page.locator.return_value
         card.evaluate_all.return_value = {"text": "Записано 2 из 5", "options": [[1, "Тема"]]}
-        card.locator.return_value.first.evaluate.return_value = {"label": "Тема", "text": ""}
+        card.locator.return_value.first.evaluate.return_value = {
+            "label": "Тема", "text": "", "ready": True,
+        }
         output = io.StringIO()
         captured_at_wait = []
         clock = datetime(2030, 12, 10, 8, tzinfo=monitor.MSK)
@@ -32,7 +34,8 @@ class BookingTimingTests(unittest.TestCase):
             captured_at_wait.append(output.getvalue())
             raise monitor.PlaywrightTimeoutError("fixture")
 
-        card.locator.return_value.filter.return_value.first.click.side_effect = finish_click
+        booking_button = card.filter.return_value.locator.return_value.filter.return_value.first
+        booking_button.click.side_effect = finish_click
         card.get_by_text.return_value.first.wait_for.side_effect = timeout
         with patch.object(monitor, "MODE", "rush"), patch.object(monitor, "now", lambda: clock):
             with redirect_stdout(output):
