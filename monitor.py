@@ -33,6 +33,7 @@ RUSH_AT = (8, 0, 0)      # во столько первый раз жмёт «О
 RUSH_END = (8, 4, 0)       # до сюда крутит цикл
 WINDOW_START = (7, 30, 0)  # с этого времени работает только рывок, обычные проверки молчат
 RETRY_PAUSE_MS = 50       # пауза между заходами меню -> «Отработки»
+IN_PLACE_RETRY_INTERVAL = 1.3  # секунды до следующего запроса после быстрого обновления
 MAX_ATTEMPTS = 6           # попыток записи на одну карточку
 BOOKING_COUNT = re.compile(r"Записано\s*(\d+)\s*из\s*(\d+)")
 
@@ -362,6 +363,66 @@ def refresh_otrabotki(page, section_url):
     open_otrabotki(page)
 
 
+WAIT_REPLACED_CARDS_JS = f"""
+(previousCards, timeout) => new Promise(resolve => {{
+    const collect = {JS};
+    const readFresh = () => previousCards.some(card => card.isConnected)
+        ? [] : collect().filter(([, , id]) => id);
+    const initial = readFresh();
+    if (initial.length) return resolve(initial);
+
+    const finish = rows => {{
+        observer.disconnect();
+        clearTimeout(timer);
+        resolve(rows);
+    }};
+    const observer = new MutationObserver(() => {{
+        const rows = readFresh();
+        if (rows.length) finish(rows);
+    }});
+    observer.observe(document, {{
+        subtree: true, childList: true, characterData: true,
+        attributes: true, attributeFilter: ['class', 'hidden', 'style', 'data-session-id']
+    }});
+    const timer = setTimeout(() => finish(readFresh()), timeout);
+}})
+"""
+
+
+def refresh_cards_in_place(page, timeout_ms=1000):
+    """Fetch via the visible menu. None means no click, {} means no verified cards."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    item = page.get_by_role("button", name="Отработки", exact=True)
+    previous_cards = None
+    click_attempted = False
+    try:
+        if item.count() != 1 or not item_in_view(page, item):
+            return None
+        previous_cards = page.evaluate_handle(
+            "() => [...document.querySelectorAll('article[data-session-id]')]"
+        )
+        if not previous_cards.evaluate("cards => cards.length"):
+            return None
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return None
+
+        click_attempted = True
+        item.click(timeout=remaining_ms)
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return {}
+        return parse_cards(previous_cards.evaluate(WAIT_REPLACED_CARDS_JS, remaining_ms))
+    except PlaywrightError:
+        return {} if click_attempted else None
+    finally:
+        if previous_cards is not None:
+            try:
+                previous_cards.dispose()
+            except PlaywrightError:
+                pass
+
+
 def wait_cards(page, limit=12):
     end = time.monotonic() + limit
     while (remaining := end - time.monotonic()) > 0:
@@ -394,8 +455,9 @@ def log_first_load_timing(page, started_at, cards_at):
                 completedInWindow(entry) && new URL(entry.name).origin === location.origin
             );
             const navigation = performance.getEntriesByType('navigation').filter(completedInWindow);
-            const slowest = requests.sort((a, b) => b.duration - a.duration)[0] || navigation[0];
+            const slowest = [...requests].sort((a, b) => b.duration - a.duration)[0] || navigation[0];
             const offset = time => (time - start) / 1000;
+            const knownOffset = time => time > 0 ? offset(time) : null;
             return {
                 requests: requests.length,
                 navigation: navigation.length,
@@ -404,6 +466,14 @@ def log_first_load_timing(page, started_at, cards_at):
                     slowest.responseStart > 0 ? offset(slowest.responseStart) : null,
                     offset(slowest.responseEnd),
                 ],
+                chain: requests.sort((a, b) => a.startTime - b.startTime).slice(0, 6).map(entry => [
+                    offset(entry.startTime),
+                    knownOffset(entry.requestStart),
+                    knownOffset(entry.responseStart),
+                    offset(entry.responseEnd),
+                    entry.connectStart > 0 && entry.connectEnd >= entry.connectStart
+                        ? (entry.connectEnd - entry.connectStart) / 1000 : null,
+                ]),
             };
         }""", [started_at, cards_at])
     except PlaywrightError:
@@ -420,7 +490,18 @@ def log_first_load_timing(page, started_at, cards_at):
         details += (
             f"; {request}: старт={start:.3f}с; первый байт={first_byte_text}; полный ответ={end:.3f}с"
         )
-    print(f"⏱ ПЕРВАЯ ЗАГРУЗКА: {details}; карточки={cards_at-started_at:.3f}с")
+    details += f"; карточки={cards_at-started_at:.3f}с"
+    if timings["chain"]:
+        def seconds(value):
+            return f"{value:.3f}с" if value is not None else "н/д"
+
+        fields = ("startTime", "requestStart", "responseStart", "responseEnd", "соединение")
+        chain = [
+            f"#{number} " + ", ".join(f"{key}={seconds(value)}" for key, value in zip(fields, request))
+            for number, request in enumerate(timings["chain"], 1)
+        ]
+        details += "; запросы по порядку: [" + "]; [".join(chain) + "]"
+    print(f"⏱ ПЕРВАЯ ЗАГРУЗКА: {details}")
 
 
 # ---------- запись ----------
@@ -523,7 +604,32 @@ def wait_booking_confirmation(page, selector, stable_id, timeout_ms=6000):
         return False
 
 
-def try_register(page, c, rule, live):
+def read_booking_form(card):
+    return card.evaluate_all("""cards => {
+      if (cards.length !== 1) return null;
+      const [card] = cards;
+      const select = card.querySelector('select');
+      return {
+        text: card.innerText,
+        options: select ? [...select.options].map((o, i) => [i, o.text.trim()]) : null,
+      };
+    }""")
+
+
+def has_open_booking_form(form, key):
+    if form is None:
+        return False
+    try:
+        current = parse(form["text"])
+    except (AttributeError, IndexError, ValueError):
+        return False
+    return (
+        current["key"] == key and current["free"] > 0 and not is_closed(current)
+        and not re.search(r"Отменить запись|Отменить ожидание|\bВ резерве\b", current["text"], re.I)
+    )
+
+
+def try_register(page, c, rule, live, *, wait_for_debt=None):
     session_id = c.get("session_id")
     selector = (
         f"article[data-session-id={json.dumps(session_id, ensure_ascii=False)}]"
@@ -532,22 +638,22 @@ def try_register(page, c, rule, live):
     card = page.locator(selector)
     step = "поиск карточки"
     try:
-        current = card.evaluate_all("""cards => {
-          if (cards.length !== 1) return null;
-          const [card] = cards;
-          const select = card.querySelector('select');
-          return {
-            text: card.innerText,
-            options: select ? [...select.options].map((o, i) => [i, o.text.trim()]) : null,
-          };
-        }""")
+        current = read_booking_form(card)
         if current is None:
             return False, "⚠️ Не нашёл карточку отработки."
         if "Отменить запись" in current["text"]:
             return True, "✅ На эту отработку уже есть запись."
+        debt = rule.get("debt", "first")
+        choice = pick_option(current["options"] or [], debt)
+        if not choice and wait_for_debt and has_open_booking_form(current, c["key"]):
+            if not wait_for_debt(c["key"]):
+                return False, "⚠️ Заявка уже не в очереди или время записи закончилось."
+            current = read_booking_form(card)
+            if not has_open_booking_form(current, c["key"]):
+                return False, "⚠️ Карточка изменилась во время загрузки задолженности."
+            choice = pick_option(current["options"] or [], debt)
         if current["options"] is None:
             return False, "⚠️ Не нашёл список задолженностей, «Записаться» не нажимал."
-        choice = pick_option(current["options"], rule.get("debt", "first"))
         if not choice:
             return False, "⚠️ Не нашёл задолженность по правилу, «Записаться» не нажимал."
         idx, label = choice
@@ -692,8 +798,27 @@ def _rush(page, rules, live, armed, notify, watched=None):
     loops = 0
     first = True
     section_url = None
+    next_refresh_at = 0.0
+
+    def wait_for_opening_debt(expected_key):
+        nonlocal used_pause
+        used_pause = True
+        time_left_ms = (deadline - now()).total_seconds() * 1000
+        if time_left_ms <= 0:
+            return False
+        page.wait_for_timeout(min(RETRY_PAUSE_MS, time_left_ms))
+        sync_armed(armed, watched)
+        return now() < deadline and armed == [expected_key]
+
     wait_until(opening)
     while now() < deadline:
+        if next_refresh_at:
+            wait = min(next_refresh_at - time.monotonic(), (deadline - now()).total_seconds())
+            if wait > 0:
+                time.sleep(wait)
+            next_refresh_at = 0.0
+            if now() >= deadline:
+                break
         if not first or not LISTENER:
             sync_armed(armed, watched)
         if not armed and not rules:
@@ -705,16 +830,27 @@ def _rush(page, rules, live, armed, notify, watched=None):
         loops += 1
         timing_start = time.perf_counter() if first else None
         first_load = None
+        in_place_retry = None
+        cards = None
         try:
             if first:
                 first = False
                 entry_started_at = time.time()
                 click_otrabotki(page, 10000)
             else:
-                refresh_otrabotki(page, section_url)
+                if loops == 2 and not attempts and section_url and page.url == section_url:
+                    retry_started = time.monotonic()
+                    cards = refresh_cards_in_place(page)
+                    if cards is not None:
+                        next_refresh_at = retry_started + IN_PLACE_RETRY_INTERVAL
+                        in_place_retry = time.monotonic() - retry_started, len(cards)
+                if cards is None:
+                    refresh_otrabotki(page, section_url)
             clicked_at = time.perf_counter() if timing_start is not None else None
-            cards = wait_cards(page)
-            section_url = page.url if cards and page.url != dashboard_url else None
+            if cards is None:
+                cards = wait_cards(page)
+            if cards or not next_refresh_at or page.url != section_url:
+                section_url = page.url if cards and page.url != dashboard_url else None
             if timing_start is not None:
                 finished_at = time.perf_counter()
                 first_load = entry_started_at, time.time()
@@ -748,10 +884,15 @@ def _rush(page, rules, live, armed, notify, watched=None):
                 continue
             key, c, rule, is_armed = candidate
             del remaining[key]
+            can_wait_for_debt = (
+                first_load is not None and not used_pause and not attempts
+                and live and is_armed and armed == [key] and not rules and c.get("session_id")
+            )
             attempts[key] = attempts.get(key, 0) + 1
             started_at = time.perf_counter()
             try:
-                done, note = try_register(page, c, rule, live)
+                registration_options = {"wait_for_debt": wait_for_opening_debt} if can_wait_for_debt else {}
+                done, note = try_register(page, c, rule, live, **registration_options)
             except Exception as e:
                 done, note = False, (
                     f"⚠️ Автозапись не удалась ({type(e).__name__}). Запишись сам."
@@ -781,6 +922,9 @@ def _rush(page, rules, live, armed, notify, watched=None):
                 break
         if first_load is not None:
             log_first_load_timing(page, *first_load)
+        if in_place_retry is not None:
+            elapsed, count = in_place_retry
+            print(f"⏱ ПОВТОР ЧЕРЕЗ МЕНЮ: обновление={elapsed:.3f}с; свежих карточек={count}")
         if stop:
             return
         if not used_pause:

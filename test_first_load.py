@@ -62,6 +62,33 @@ class FirstLoadTimingTests(unittest.TestCase):
         self.assertGreater(offsets[0], 0)
         self.assertEqual(offsets, sorted(offsets))
 
+    def test_lists_up_to_six_requests_in_start_order_with_browser_timing_fields(self):
+        started_at, cards_at = self.page.evaluate("""async () => {
+            const timestamp = () => (performance.timeOrigin + performance.now()) / 1000;
+            const startedAt = timestamp();
+            for (let index = 0; index < 8; index++) {
+                await new Promise(resolve => setTimeout(resolve, 15));
+                await fetch('/private-request?account=someone&index=' + index).then(response => response.text());
+            }
+            await new Promise(resolve => setTimeout(resolve, 20));
+            return [startedAt, timestamp()];
+        }""")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            monitor.log_first_load_timing(self.page, started_at, cards_at)
+
+        line = output.getvalue()
+        self.assertIn("fetch/xhr=8", line)
+        self.assertNotIn("private-request", line)
+        self.assertNotIn("someone", line)
+        entries = re.findall(r"\[#(\d+) startTime=(\d+\.\d+)с, ([^\]]+)\]", line)
+        self.assertEqual([int(number) for number, _, _ in entries], list(range(1, 7)))
+        starts = [float(start) for _, start, _ in entries]
+        self.assertEqual(starts, sorted(set(starts)))
+        for _, _, fields in entries:
+            self.assertRegex(fields, r"^requestStart=(?:\d+\.\d+с|н/д), responseStart=")
+            self.assertRegex(fields, r", responseEnd=\d+\.\d+с, соединение=(?:\d+\.\d+с|н/д)$")
+
     def test_reports_page_navigation_that_started_during_first_load(self):
         started_at = self.page.evaluate("(performance.timeOrigin + performance.now()) / 1000")
         self.page.goto("https://portal.fixture/another-secret")

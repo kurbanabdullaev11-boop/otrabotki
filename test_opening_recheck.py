@@ -103,6 +103,38 @@ class OpeningRecheckTests(unittest.TestCase):
         self.book.assert_not_called()
         self.refresh.assert_not_called()
 
+    def set_up_in_place_retry(self):
+        self.initial = self.late = {"target": card("target", 0)}
+        section = monitor.URL + "#section"
+        monitor.click_otrabotki.side_effect = lambda page, _: setattr(page, "url", section)
+        return section
+
+    def test_books_fresh_card_on_first_retry_without_reloading(self):
+        self.set_up_in_place_retry()
+        with patch.object(monitor, "refresh_cards_in_place", return_value={"target": card("target", 1)}) as fast:
+            self.run_rush(["target"])
+        fast.assert_called_once_with(self.page)
+        self.book.assert_called_once()
+        self.refresh.assert_not_called()
+
+    def test_waits_until_next_visit_before_reloading_after_unverified_attempt(self):
+        section = self.set_up_in_place_retry()
+        events = []
+        self.refresh.side_effect = lambda *_: (events.append("reload"), self.expire())
+
+        def inconclusive(_):
+            events.append("in-place")
+            return {}
+
+        with patch.object(monitor, "refresh_cards_in_place", side_effect=inconclusive), \
+                patch.object(monitor.time, "sleep", side_effect=lambda delay: events.append(delay)):
+            self.run_rush(["target"])
+        self.assertEqual(events[0], "in-place")
+        self.assertGreater(events[1], 0)
+        self.assertEqual(events[2:], ["reload"])
+        self.refresh.assert_called_once_with(self.page, section)
+        self.book.assert_not_called()
+
 
 class OpeningRecheckBrowserTest(unittest.TestCase):
     def test_reads_cards_rendered_after_the_initial_snapshot(self):
