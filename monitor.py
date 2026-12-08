@@ -26,9 +26,11 @@ MSK = ZoneInfo("Europe/Moscow")
 MODE = os.environ.get("MODE", "check")
 # LISTENER=1: на сервере кнопки принимает отдельный процесс (MODE=listen), очередь в queue.json
 LISTENER = os.environ.get("LISTENER") == "1"
+PREOPEN_SECTION = os.environ.get("PREOPEN_SECTION") == "1"
 QUEUE_FILE = "queue.json"
 # Окно рывка по московскому времени
 LOGIN_AT = (7, 55, 0)      # во столько бот входит в портфолио и открывает меню
+PREOPEN_AT = (7, 59, 35)
 RUSH_AT = (8, 0, 0)      # во столько первый раз жмёт «Отработки»
 RUSH_END = (8, 4, 0)       # до сюда крутит цикл
 WINDOW_START = (7, 30, 0)  # с этого времени работает только рывок, обычные проверки молчат
@@ -342,6 +344,15 @@ def click_otrabotki(page, timeout=10000):
     item.click(timeout=1000)  # не нашли: бросит TimeoutError
 
 
+def prepare_opening_section(page):
+    dashboard = page.url
+    click_otrabotki(page, timeout=4000)
+    cards = wait_cards(page, limit=5)
+    if page.url != dashboard and cards and all(card.get("session_id") for card in cards.values()):
+        return page.url
+    return None
+
+
 def open_otrabotki(page):
     """Выход в главное меню и заход в «Отработки» (так сайт обновляет данные)."""
     try:
@@ -419,6 +430,97 @@ def refresh_cards_in_place(page, timeout_ms=1000):
         if previous_cards is not None:
             try:
                 previous_cards.dispose()
+            except PlaywrightError:
+                pass
+
+
+OBSERVE_OPENING_CLICK_JS = f"""
+menu => {{
+    const collect = {JS};
+    const articles = () => [...document.querySelectorAll('article[data-session-id]')];
+    if (!articles().length) return null;
+    let clickedAt;
+    let previousCards;
+    const onClick = event => {{
+        if (clickedAt === undefined && event.isTrusted && event.composedPath().includes(menu)) {{
+            clickedAt = performance.now();
+            previousCards = articles();
+        }}
+    }};
+    document.addEventListener('click', onClick, true);
+    return {{
+        stop: () => document.removeEventListener('click', onClick, true),
+        wait: timeout => new Promise(resolve => {{
+            if (!previousCards?.length) return resolve([]);
+            const readFresh = () => {{
+                if (previousCards.some(card => card.isConnected)) return [];
+                const hasResponse = performance.getEntriesByType('resource').some(entry =>
+                    ['fetch', 'xmlhttprequest'].includes(entry.initiatorType) &&
+                    entry.startTime >= clickedAt && entry.responseEnd > 0 && entry.transferSize > 0 &&
+                    new URL(entry.name, location.href).origin === location.origin
+                );
+                return hasResponse ? collect().filter(([, , id]) => id) : [];
+            }};
+            const initial = readFresh();
+            if (initial.length) return resolve(initial);
+            const finish = rows => {{
+                mutations.disconnect();
+                resources.disconnect();
+                clearTimeout(timer);
+                resolve(rows);
+            }};
+            const check = () => {{
+                const rows = readFresh();
+                if (rows.length) finish(rows);
+            }};
+            const mutations = new MutationObserver(check);
+            const resources = new PerformanceObserver(check);
+            mutations.observe(document, {{
+                subtree: true, childList: true, characterData: true,
+                attributes: true, attributeFilter: ['class', 'hidden', 'style', 'data-session-id']
+            }});
+            resources.observe({{entryTypes: ['resource']}});
+            const timer = setTimeout(() => finish(readFresh()), timeout);
+        }}),
+    }};
+}}
+"""
+
+
+def refresh_opening_cards(page, timeout_ms=9000):
+    """Return observed replacements and time until the native click returned."""
+    started_at = time.monotonic()
+    deadline = started_at + timeout_ms / 1000
+    item = page.get_by_role("button", name="Отработки", exact=True)
+    observer = None
+    click_attempted = False
+    click_elapsed = None
+    try:
+        if item.count() != 1 or not item_in_view(page, item):
+            return None, None
+        observer = item.evaluate_handle(OBSERVE_OPENING_CLICK_JS, timeout=timeout_ms)
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0 or not observer.evaluate("observer => !!observer"):
+            return None, None
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return None, None
+
+        click_attempted = True
+        item.click(timeout=remaining_ms)
+        click_elapsed = time.monotonic() - started_at
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return {}, click_elapsed
+        rows = observer.evaluate("(observer, timeout) => observer.wait(timeout)", remaining_ms)
+        return parse_cards(rows), click_elapsed
+    except PlaywrightError:
+        return ({} if click_attempted else None), click_elapsed
+    finally:
+        if observer is not None:
+            try:
+                observer.evaluate("observer => observer?.stop()")
+                observer.dispose()
             except PlaywrightError:
                 pass
 
@@ -799,6 +901,22 @@ def _rush(page, rules, live, armed, notify, watched=None):
     first = True
     section_url = None
     next_refresh_at = 0.0
+    prepared_section = None
+    preopen_attempted = False
+    opening_refresh_attempted = False
+
+    if PREOPEN_SECTION:
+        prepare_at = at(PREOPEN_AT)
+        if now() < prepare_at:
+            wait_until(prepare_at)
+        sync_armed(armed, watched)
+        if (armed or rules) and (opening - now()).total_seconds() >= 15:
+            preopen_attempted = True
+            try:
+                prepared_section = prepare_opening_section(page)
+            except PlaywrightError:
+                pass
+            print("Раздел заранее открыт" if prepared_section else "Раздел заранее не подготовлен")
 
     def wait_for_opening_debt(expected_key):
         nonlocal used_pause
@@ -832,13 +950,31 @@ def _rush(page, rules, live, armed, notify, watched=None):
         first_load = None
         in_place_retry = None
         cards = None
+        opening_path = "обычный"
+        menu_click_seconds = None
+        ignore_current_cards = False
         try:
             if first:
                 first = False
                 entry_started_at = time.time()
-                click_otrabotki(page, 10000)
+                if prepared_section and page.url == prepared_section:
+                    section_url = prepared_section
+                    retry_started = time.monotonic()
+                    cards, menu_click_seconds = refresh_opening_cards(page)
+                    if cards is not None:
+                        opening_refresh_attempted = True
+                        opening_path = "заранее открытый раздел" if cards else "обновление не подтверждено"
+                        ignore_current_cards = not cards
+                        next_refresh_at = retry_started + IN_PLACE_RETRY_INTERVAL
+                if cards is None:
+                    if preopen_attempted and (prepared_section or page.url != dashboard_url):
+                        opening_path = "обычный после подготовки"
+                        open_otrabotki(page)
+                    else:
+                        click_otrabotki(page, 10000)
             else:
-                if loops == 2 and not attempts and section_url and page.url == section_url:
+                if (loops == 2 and not attempts and not opening_refresh_attempted
+                        and section_url and page.url == section_url):
                     retry_started = time.monotonic()
                     cards = refresh_cards_in_place(page)
                     if cards is not None:
@@ -854,12 +990,18 @@ def _rush(page, rules, live, armed, notify, watched=None):
             if timing_start is not None:
                 finished_at = time.perf_counter()
                 first_load = entry_started_at, time.time()
+                click_elapsed = menu_click_seconds if opening_refresh_attempted else clicked_at - timing_start
+                click_text = f"{click_elapsed:.3f}с" if click_elapsed is not None else "н/д"
+                load_text = (
+                    f"{max(0, finished_at - timing_start - click_elapsed):.3f}с"
+                    if click_elapsed is not None else "н/д"
+                )
                 print(
-                    f"⏱ ПЕРВЫЙ ВХОД: нажатие={clicked_at-timing_start:.3f}с; "
-                    f"загрузка карточек={finished_at-clicked_at:.3f}с; "
+                    f"⏱ ПЕРВЫЙ ВХОД: нажатие={click_text}; загрузка карточек={load_text}; "
                     f"всего={finished_at-timing_start:.3f}с; "
                     f"карточек={len(cards)}; "
-                    f"старт от {opening:%H:%M:%S} МСК={entry_started_at-opening.timestamp():.3f}с"
+                    f"старт от {opening:%H:%M:%S} МСК={entry_started_at-opening.timestamp():.3f}с; "
+                    f"путь={opening_path}"
                 )
         except Exception as e:
             print(f"  заход {loops}: {type(e).__name__}")
@@ -872,7 +1014,7 @@ def _rush(page, rules, live, armed, notify, watched=None):
             sync_armed(armed, watched)
             candidate = next_booking(remaining, armed, rules, attempts, completed)
             if candidate is None:
-                if first_load is None or attempts or used_pause or not (armed or rules):
+                if first_load is None or ignore_current_cards or attempts or used_pause or not (armed or rules):
                     break
                 # The portal can render more cards during the normal retry pause.
                 used_pause = True
